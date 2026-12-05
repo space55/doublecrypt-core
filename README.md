@@ -205,18 +205,18 @@ The cache uses `write_blocks()` during `sync()`, so a `NetworkBlockStore` undern
 
 ### `network_store` — Remote TLS block store _(feature: `network`)_
 
-`NetworkBlockStore` connects to a [`doublecrypt-server`](https://github.com/doublecrypt/doublecrypt-server) over TLS using a 4-byte little-endian length-prefixed protobuf protocol. After the TLS handshake the client authenticates with a token derived from the master key (see [`derive_auth_token`](#authentication)).
+`NetworkBlockStore` connects to a [`doublecrypt-server`](https://github.com/doublecrypt/doublecrypt-server) over TLS using a 4-byte little-endian length-prefixed protobuf protocol. Addresses of the form `wss://host[/path]` use WebSockets instead, for running behind Cloudflare or HTTP load balancers. After connecting, the client authenticates with the vault key (see [Vault keys and passwords](#authentication)).
 
 ```rust
 use std::path::Path;
 use doublecrypt_core::network_store::NetworkBlockStore;
 
-let master_key = [0u8; 32];
+let vault_key = [0u8; 32];
 let store = NetworkBlockStore::connect(
     "10.0.0.5:9100",
     "block-server",
     Path::new("certs/ca.pem"),
-    &master_key,
+    vault_key,
 )?;
 ```
 
@@ -226,11 +226,9 @@ Or with the builder for full control:
 use std::time::Duration;
 use doublecrypt_core::network_store::{NetworkBlockStore, NetworkBlockStoreConfig};
 
-let master_key = [0u8; 32];
+let vault_key = [0u8; 32];
 let store = NetworkBlockStore::from_config(
-    NetworkBlockStoreConfig::new("10.0.0.5:9100", "block-server")
-        .ca_cert("certs/ca.pem")
-        .auth_token(&master_key)
+    NetworkBlockStoreConfig::new("wss://vault.example.com", "vault.example.com", vault_key)
         .connect_timeout(Duration::from_secs(5))
         .io_timeout(Duration::from_secs(60)),
 )?;
@@ -238,7 +236,7 @@ let store = NetworkBlockStore::from_config(
 
 **Features:**
 
-- **Key-derived authentication** — the master key is used to derive an auth token via HKDF. The server stores only a hash of this token, never the encryption key.
+- **Vault-key authentication** — the client sends the vault key; the server attaches the volume tagged with its BLAKE3 hash. The password and master key never leave the client.
 - **Request pipelining** — `read_blocks()`/`write_blocks()` send a full batch of requests before reading any responses (up to 64 at a time).
 - **Automatic reconnection** — one transparent retry with a fresh TLS handshake + re-authentication on I/O failure.
 - **Configurable timeouts** — connect timeout (default 10 s) and I/O timeout (default 30 s).
@@ -249,10 +247,11 @@ let store = NetworkBlockStore::from_config(
 use std::sync::Arc;
 use doublecrypt_core::network_store::NetworkBlockStore;
 use doublecrypt_core::cached_store::CachedBlockStore;
-use doublecrypt_core::crypto::ChaChaEngine;
+use doublecrypt_core::crypto::{derive_master_key, ChaChaEngine};
 use doublecrypt_core::fs::FilesystemCore;
 
-let net = NetworkBlockStore::connect(addr, sni, ca, &master_key)?;
+let master_key = derive_master_key(password.as_bytes(), &vault_key)?;
+let net = NetworkBlockStore::connect(addr, sni, ca, vault_key)?;
 let store = Arc::new(CachedBlockStore::new(net, 1024));
 let crypto = Arc::new(ChaChaEngine::new(&master_key)?);
 let mut fs = FilesystemCore::new(store, crypto);
@@ -277,7 +276,7 @@ The `proto` module contains hand-written [prost](https://crates.io/crates/prost)
 | `WriteBlockResponse`   | _(empty — success acknowledgement)_                                   |
 | `SyncResponse`         | _(empty — success acknowledgement)_                                   |
 | `GetInfoResponse`      | `block_size: u64`, `total_blocks: u64`                                |
-| `AuthenticateRequest`  | `auth_token: Vec<u8>` (32-byte HKDF-derived token)                    |
+| `AuthenticateRequest`  | `auth_token: Vec<u8>` (the 32-byte vault key)                         |
 | `AuthenticateResponse` | _(empty — success acknowledgement)_                                   |
 | `ErrorResponse`        | `code: i32`, `message: String`                                        |
 
@@ -326,17 +325,20 @@ let engine = ChaChaEngine::generate()?;
 The derived key is zeroized on drop.
 
 <a id="authentication"></a>
-**`derive_auth_token`** — derives a 32-byte auth token from the same master key using a separate HKDF info string (`"server-auth-token"`). This token is cryptographically independent of the encryption key — learning it reveals nothing about the key used to encrypt blocks.
+**Vault keys and passwords.** A network vault has two independent secrets:
+
+- The **vault key**: 32 random bytes from `generate_vault_key()`. The client sends it to the server, which attaches the EBS volume tagged `auth_token_hash = BLAKE3(vault_key)`. It identifies the vault and authorizes access, but can't decrypt anything.
+- The **password**: never leaves the client. `derive_master_key` turns it into the master key with Argon2id (64 MiB, 3 passes, 1 lane), salted with `BLAKE3-derive-key("doublecrypt v2 2026-12-05 master key salt", vault_key)`, so the same password gives a different key in every vault.
 
 ```rust
-use doublecrypt_core::crypto::derive_auth_token;
+use doublecrypt_core::crypto::{derive_master_key, generate_vault_key, ChaChaEngine};
 
-let auth_token: [u8; 32] = derive_auth_token(&master_key)?;
-// Send to server via Authenticate RPC.
-// Server stores BLAKE3(auth_token) and compares on connect.
+let vault_key = generate_vault_key();                 // give to the user; tag the volume with BLAKE3(vault_key)
+let master_key = derive_master_key(b"password", &vault_key)?;
+let engine = ChaChaEngine::new(&master_key)?;
 ```
 
-This means the master key is the **only secret** needed to both encrypt data and authenticate to the server. Two users who share a master key can connect from different devices without exchanging client certificates.
+Test vector: vault key `11` × 32 and password `password` give master key `23330cbc030ca7fbe9b77c3b22396ed69ce0acea36edf7398cd9372bd2923456`.
 
 **Helper functions:**
 

@@ -1,5 +1,5 @@
-//! Connects to a `doublecrypt-server` over TLS, authenticates with a
-//! key-derived token, mounts a network-backed encrypted filesystem with a
+//! Connects to a `doublecrypt-server` over TLS, authenticates with the
+//! vault key, derives the master key from the password, mounts a network-backed encrypted filesystem with a
 //! write-back cache, and performs basic operations.
 //!
 //! Run with:
@@ -7,14 +7,15 @@
 //!       --addr 127.0.0.1:9100 \
 //!       --server-name localhost \
 //!       --ca certs/ca.pem \
-//!       --master-key 0000000000000000000000000000000000000000000000000000000000000000
+//!       --vault-key 0000000000000000000000000000000000000000000000000000000000000000 \
+//!       --password 'correct horse battery staple'
 
 use std::path::Path;
 use std::sync::Arc;
 
 use doublecrypt_core::block_store::BlockStore;
 use doublecrypt_core::cached_store::CachedBlockStore;
-use doublecrypt_core::crypto::ChaChaEngine;
+use doublecrypt_core::crypto::{derive_master_key, ChaChaEngine};
 use doublecrypt_core::fs::FilesystemCore;
 use doublecrypt_core::network_store::NetworkBlockStore;
 
@@ -24,7 +25,8 @@ fn main() {
     let mut addr = "127.0.0.1:9100";
     let mut server_name = "localhost";
     let mut ca = "certs/ca.pem";
-    let mut master_key_hex = "";
+    let mut vault_key_hex = "";
+    let mut password = "";
     let mut init = false;
 
     let mut i = 1;
@@ -42,8 +44,12 @@ fn main() {
                 ca = &args[i + 1];
                 i += 2;
             }
-            "--master-key" => {
-                master_key_hex = &args[i + 1];
+            "--vault-key" => {
+                vault_key_hex = &args[i + 1];
+                i += 2;
+            }
+            "--password" => {
+                password = &args[i + 1];
                 i += 2;
             }
             "--init" => {
@@ -57,18 +63,20 @@ fn main() {
         }
     }
 
-    if master_key_hex.is_empty() || master_key_hex.len() != 64 {
-        eprintln!("--master-key must be a 64-character hex string (32 bytes)");
+    if vault_key_hex.len() != 64 {
+        eprintln!("--vault-key must be a 64-character hex string (32 bytes)");
         std::process::exit(1);
     }
 
-    let master_key: Vec<u8> = (0..32)
-        .map(|i| u8::from_str_radix(&master_key_hex[i * 2..i * 2 + 2], 16).unwrap())
-        .collect();
+    let mut vault_key = [0u8; 32];
+    for (i, byte) in vault_key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&vault_key_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let master_key = derive_master_key(password.as_bytes(), &vault_key).expect("derive master key");
 
     // ── Connect ─────────────────────────────────────────────
     println!("Connecting to {addr} (SNI: {server_name})...");
-    let net = NetworkBlockStore::connect(addr, server_name, Path::new(ca), &master_key)
+    let net = NetworkBlockStore::connect(addr, server_name, Path::new(ca), vault_key)
         .expect("failed to connect to server");
 
     println!(

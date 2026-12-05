@@ -18,10 +18,12 @@
 //! * **Automatic reconnection** — a single retry on I/O failure with a fresh
 //!   connection (re-authenticates automatically).
 //! * **Configurable timeouts** — connect, read, and write deadlines.
-//! * **Key-derived authentication** — once connected, the client sends an
-//!   `Authenticate` request containing a token derived from the master key
-//!   via HKDF (see [`derive_auth_token`](crate::crypto::derive_auth_token)).
-//!   This proves possession of the encryption key without revealing it.
+//! * **Vault-key authentication** — once connected, the client sends an
+//!   `Authenticate` request containing the vault key, a random 32-byte
+//!   identifier (see [`generate_vault_key`](crate::crypto::generate_vault_key)).
+//!   The server attaches the volume tagged `BLAKE3(vault_key)`. The vault key
+//!   is independent of the password and master key, which never leave the
+//!   client.
 //!
 //! # Quick start
 //!
@@ -30,12 +32,12 @@
 //! use doublecrypt_core::network_store::NetworkBlockStore;
 //! use doublecrypt_core::block_store::BlockStore;
 //!
-//! let master_key = [0u8; 32];
+//! let vault_key = [0u8; 32];
 //! let store = NetworkBlockStore::connect(
 //!     "127.0.0.1:9100",
 //!     "localhost",
 //!     Path::new("certs/ca.pem"),
-//!     &master_key,
+//!     vault_key,
 //! ).expect("connect to server");
 //!
 //! let data = store.read_block(0).expect("read block 0");
@@ -48,10 +50,9 @@
 //! use doublecrypt_core::network_store::{NetworkBlockStore, NetworkBlockStoreConfig};
 //! use doublecrypt_core::block_store::BlockStore;
 //!
-//! let master_key = [0u8; 32];
+//! let vault_key = [0u8; 32];
 //! let store = NetworkBlockStore::from_config(
-//!     NetworkBlockStoreConfig::new("wss://vault.example.com", "vault.example.com")
-//!         .auth_token(&master_key)
+//!     NetworkBlockStoreConfig::new("wss://vault.example.com", "vault.example.com", vault_key)
 //!         .connect_timeout(Duration::from_secs(5))
 //!         .io_timeout(Duration::from_secs(60)),
 //! ).expect("connect to server");
@@ -72,7 +73,8 @@ use tungstenite::http::Uri;
 use tungstenite::{Message, WebSocket};
 
 use crate::block_store::BlockStore;
-use crate::crypto;
+use crate::crypto::VAULT_KEY_LEN;
+use zeroize::Zeroize;
 use crate::error::{FsError, FsResult};
 use crate::proto;
 
@@ -92,24 +94,29 @@ pub struct NetworkBlockStoreConfig {
     addr: String,
     server_name: String,
     ca_cert: PathBuf,
-    auth_token: [u8; 32],
+    vault_key: [u8; VAULT_KEY_LEN],
     connect_timeout: Duration,
     io_timeout: Duration,
 }
 
 impl NetworkBlockStoreConfig {
-    /// Create a config targeting `addr` with the given TLS server name (SNI).
+    /// Create a config targeting `addr` with the given TLS server name (SNI),
+    /// authenticating with `vault_key`.
     ///
     /// `addr` is `"host:port"` for the TCP transport, or a `wss://` / `ws://`
     /// URL for the WebSocket transport. An empty `server_name` falls back to
     /// the URL's host for WebSockets. Timeouts default to 10 s (connect) and
     /// 30 s (I/O).
-    pub fn new(addr: impl Into<String>, server_name: impl Into<String>) -> Self {
+    pub fn new(
+        addr: impl Into<String>,
+        server_name: impl Into<String>,
+        vault_key: [u8; VAULT_KEY_LEN],
+    ) -> Self {
         Self {
             addr: addr.into(),
             server_name: server_name.into(),
             ca_cert: PathBuf::new(),
-            auth_token: [0u8; 32],
+            vault_key,
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(30),
         }
@@ -117,19 +124,6 @@ impl NetworkBlockStoreConfig {
 
     pub fn ca_cert(mut self, path: impl Into<PathBuf>) -> Self {
         self.ca_cert = path.into();
-        self
-    }
-
-    /// Set the auth token by deriving it from the given master key.
-    pub fn auth_token(mut self, master_key: &[u8]) -> Self {
-        self.auth_token = crypto::derive_auth_token(master_key)
-            .expect("HKDF auth-token derivation should not fail with valid key material");
-        self
-    }
-
-    /// Set a pre-derived auth token directly.
-    pub fn auth_token_raw(mut self, token: [u8; 32]) -> Self {
-        self.auth_token = token;
         self
     }
 
@@ -141,6 +135,12 @@ impl NetworkBlockStoreConfig {
     pub fn io_timeout(mut self, d: Duration) -> Self {
         self.io_timeout = d;
         self
+    }
+}
+
+impl Drop for NetworkBlockStoreConfig {
+    fn drop(&mut self) {
+        self.vault_key.zeroize();
     }
 }
 
@@ -164,19 +164,15 @@ pub struct NetworkBlockStore {
 }
 
 impl NetworkBlockStore {
-    /// Connect to a `doublecrypt-server` with key-derived authentication
+    /// Connect to a `doublecrypt-server` and authenticate with `vault_key`
     /// (convenience wrapper around [`from_config`](Self::from_config)).
     pub fn connect(
         addr: &str,
         server_name: &str,
         ca_cert: &Path,
-        master_key: &[u8],
+        vault_key: [u8; VAULT_KEY_LEN],
     ) -> FsResult<Self> {
-        Self::from_config(
-            NetworkBlockStoreConfig::new(addr, server_name)
-                .ca_cert(ca_cert)
-                .auth_token(master_key),
-        )
+        Self::from_config(NetworkBlockStoreConfig::new(addr, server_name, vault_key).ca_cert(ca_cert))
     }
 
     /// Connect using a [`NetworkBlockStoreConfig`].
@@ -187,7 +183,7 @@ impl NetworkBlockStore {
         let mut conn = establish_connection(&config, &tls_config)?;
 
         // Authenticate with the key-derived token.
-        authenticate(&mut conn, &config.auth_token)?;
+        authenticate(&mut conn, &config.vault_key)?;
 
         // Issue GetInfo to learn block geometry.
         let req = proto::Request {
@@ -228,7 +224,7 @@ impl NetworkBlockStore {
     /// re-authentication.
     fn reconnect(&self) -> FsResult<Connection> {
         let mut conn = establish_connection(&self.config, &self.tls_config)?;
-        authenticate(&mut conn, &self.config.auth_token)?;
+        authenticate(&mut conn, &self.config.vault_key)?;
         Ok(conn)
     }
 
@@ -414,12 +410,12 @@ impl BlockStore for NetworkBlockStore {
 // ── Authentication ──────────────────────────────────────────
 
 /// Send an Authenticate request and verify the server accepts it.
-fn authenticate(conn: &mut Connection, auth_token: &[u8; 32]) -> FsResult<()> {
+fn authenticate(conn: &mut Connection, vault_key: &[u8; VAULT_KEY_LEN]) -> FsResult<()> {
     let req = proto::Request {
         request_id: 2,
         command: Some(proto::request::Command::Authenticate(
             proto::AuthenticateRequest {
-                auth_token: auth_token.to_vec(),
+                auth_token: vault_key.to_vec(),
             },
         )),
     };

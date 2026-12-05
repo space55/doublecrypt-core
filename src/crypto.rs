@@ -79,18 +79,48 @@ impl Drop for ChaChaEngine {
     }
 }
 
-/// Derive a 32-byte auth token from a master key using HKDF-SHA256.
+/// Length of a vault key, in bytes.
+pub const VAULT_KEY_LEN: usize = 32;
+
+/// Generate a new random vault key.
 ///
-/// The token is derived with a distinct info string (`"server-auth-token"`),
-/// making it cryptographically independent of the encryption key derived by
-/// [`ChaChaEngine::new`]. The server stores `BLAKE3(token)` and never learns
-/// the encryption key.
-pub fn derive_auth_token(master_key: &[u8]) -> FsResult<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(Some(b"doublecrypt-v1"), master_key);
-    let mut token = [0u8; 32];
-    hk.expand(b"server-auth-token", &mut token)
-        .map_err(|e| FsError::Encryption(format!("HKDF auth-token derivation failed: {e}")))?;
-    Ok(token)
+/// The vault key identifies a vault and authorizes access to it: the client
+/// sends it to `doublecrypt-server`, which looks up the volume tagged with
+/// `BLAKE3(vault_key)`. It is independent of the password, which never
+/// leaves the client.
+pub fn generate_vault_key() -> [u8; VAULT_KEY_LEN] {
+    let mut key = [0u8; VAULT_KEY_LEN];
+    rand::thread_rng().fill_bytes(&mut key);
+    key
+}
+
+/// Argon2id cost parameters for [`derive_master_key`]: 64 MiB, 3 passes, 1 lane.
+const KDF_MEMORY_KIB: u32 = 64 * 1024;
+const KDF_ITERATIONS: u32 = 3;
+const KDF_PARALLELISM: u32 = 1;
+
+/// Context string for deriving the Argon2id salt from the vault key.
+const KDF_SALT_CONTEXT: &str = "doublecrypt v2 2026-12-05 master key salt";
+
+/// Derive a vault's 32-byte master key from its password.
+///
+/// Uses Argon2id, salted with a value derived from the vault key, so every
+/// vault gets a unique salt without storing one. The salt isn't secret (the
+/// server sees the vault key); the work factor is what protects the password
+/// from offline guessing by anyone holding the vault's ciphertext.
+pub fn derive_master_key(
+    password: &[u8],
+    vault_key: &[u8; VAULT_KEY_LEN],
+) -> FsResult<[u8; 32]> {
+    let params = argon2::Params::new(KDF_MEMORY_KIB, KDF_ITERATIONS, KDF_PARALLELISM, Some(32))
+        .map_err(|e| FsError::Encryption(format!("invalid Argon2 parameters: {e}")))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let salt = blake3::derive_key(KDF_SALT_CONTEXT, vault_key);
+    let mut master_key = [0u8; 32];
+    argon
+        .hash_password_into(password, &salt, &mut master_key)
+        .map_err(|e| FsError::Encryption(format!("Argon2 key derivation failed: {e}")))?;
+    Ok(master_key)
 }
 
 /// Encrypt a logical object payload into an EncryptedObject envelope.

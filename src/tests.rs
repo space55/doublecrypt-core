@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::block_store::{BlockStore, MemoryBlockStore};
-use crate::crypto::{ChaChaEngine, CryptoEngine};
+use crate::crypto::ChaChaEngine;
 use crate::fs::FilesystemCore;
 use crate::model::{InodeKind, DEFAULT_BLOCK_SIZE};
 
@@ -260,55 +260,38 @@ fn test_sync_does_not_error() {
 // ── Authentication tests ────────────────────────────────────
 
 #[test]
-fn test_derive_auth_token_deterministic() {
-    let key = [0xABu8; 32];
-    let t1 = crate::crypto::derive_auth_token(&key).unwrap();
-    let t2 = crate::crypto::derive_auth_token(&key).unwrap();
-    assert_eq!(t1, t2, "same master key must produce the same auth token");
+fn test_vault_keys_are_random() {
+    let k1 = crate::crypto::generate_vault_key();
+    let k2 = crate::crypto::generate_vault_key();
+    assert_ne!(k1, k2);
+    assert_ne!(k1, [0u8; 32]);
 }
 
 #[test]
-fn test_derive_auth_token_different_keys() {
-    let t1 = crate::crypto::derive_auth_token(&[1u8; 32]).unwrap();
-    let t2 = crate::crypto::derive_auth_token(&[2u8; 32]).unwrap();
-    assert_ne!(
-        t1, t2,
-        "different master keys must produce different auth tokens"
-    );
+fn test_derive_master_key_vector() {
+    // Pinned so other implementations (the web portal) can check against it.
+    let vault_key = [0x11u8; 32];
+    let key = crate::crypto::derive_master_key(b"password", &vault_key).unwrap();
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "23330cbc030ca7fbe9b77c3b22396ed69ce0acea36edf7398cd9372bd2923456");
 }
 
 #[test]
-fn test_auth_token_independent_of_encryption_key() {
-    let master = [0x42u8; 32];
-    let auth_token = crate::crypto::derive_auth_token(&master).unwrap();
-    let engine = ChaChaEngine::new(&master).unwrap();
-
-    // The encryption key is internal, but we can verify independence by
-    // checking that the auth token is not the same bytes as encrypting
-    // an empty payload (which would be the case if the same HKDF info
-    // were used).
-    let (nonce, ciphertext) = engine.encrypt(b"").unwrap();
-    // Auth token should not appear anywhere in the encrypt output.
-    assert_ne!(auth_token.to_vec(), nonce);
-    assert_ne!(auth_token.to_vec(), ciphertext);
-    // And the token itself is 32 bytes.
-    assert_eq!(auth_token.len(), 32);
+fn test_derive_master_key_depends_on_password_and_vault_key() {
+    let vault_key = [0x11u8; 32];
+    let base = crate::crypto::derive_master_key(b"password", &vault_key).unwrap();
+    let other_password = crate::crypto::derive_master_key(b"Password", &vault_key).unwrap();
+    let other_vault = crate::crypto::derive_master_key(b"password", &[0x12u8; 32]).unwrap();
+    assert_ne!(base, other_password, "password must change the key");
+    assert_ne!(base, other_vault, "the same password in another vault must give another key");
 }
 
 #[test]
-fn test_auth_token_blake3_hash_stable() {
-    let master = [0xFFu8; 32];
-    let token = crate::crypto::derive_auth_token(&master).unwrap();
-    let hash1 = blake3::hash(&token);
-    let hash2 = blake3::hash(&token);
-    assert_eq!(
-        hash1, hash2,
-        "BLAKE3 hash of auth token must be deterministic"
-    );
-    // Different token → different hash.
-    let other_token = crate::crypto::derive_auth_token(&[0x00u8; 32]).unwrap();
-    let other_hash = blake3::hash(&other_token);
-    assert_ne!(hash1, other_hash);
+fn test_master_key_independent_of_vault_key() {
+    let vault_key = crate::crypto::generate_vault_key();
+    let master = crate::crypto::derive_master_key(b"hunter2", &vault_key).unwrap();
+    assert_ne!(master, vault_key);
+    assert_ne!(master, *blake3::hash(&vault_key).as_bytes());
 }
 
 #[test]
@@ -316,7 +299,7 @@ fn test_authenticate_proto_roundtrip() {
     use crate::proto;
     use prost::Message;
 
-    let token = crate::crypto::derive_auth_token(&[0xAA; 32]).unwrap();
+    let token = [0xAAu8; 32];
 
     // Encode a request.
     let req = proto::Request {

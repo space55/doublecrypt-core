@@ -20,11 +20,12 @@ use std::sync::Arc;
 
 use crate::block_store::{DeviceBlockStore, DiskBlockStore, MemoryBlockStore};
 use crate::cached_store::CachedBlockStore;
-use crate::crypto::ChaChaEngine;
+use crate::crypto::{self, ChaChaEngine, VAULT_KEY_LEN};
 use crate::error::FsErrorCode;
 use crate::fs::FilesystemCore;
 use crate::model::DEFAULT_BLOCK_SIZE;
 use crate::network_store::NetworkBlockStoreConfig;
+use zeroize::Zeroize;
 
 /// Opaque handle to a FilesystemCore instance.
 pub struct FsHandle {
@@ -187,35 +188,30 @@ pub unsafe extern "C" fn fs_create_device(
     Box::into_raw(handle)
 }
 
-/// Create a filesystem handle backed by a remote `doublecrypt-server` over TLS.
+/// Create a filesystem handle backed by a remote `doublecrypt-server`.
 ///
-/// The connection uses key-derived authentication (HKDF from the master key)
-/// and wraps the network store in a write-back LRU cache.
+/// The client authenticates with the vault key and encrypts with the master
+/// key; the two are independent, and the master key never leaves the client.
+/// The network store is wrapped in a write-back LRU cache.
 ///
-/// Create a filesystem handle backed by a remote `doublecrypt-server` over TLS.
-///
-/// The connection uses key-derived authentication (HKDF from the master key)
-/// and wraps the network store in a write-back LRU cache.
-///
-/// `addr`: null-terminated server address, e.g. `"10.0.0.5:9100"`.
+/// `addr`: null-terminated server address: `"host:port"` for TCP, or a
+///   `wss://` URL for WebSockets.
 /// `server_name`: null-terminated TLS SNI hostname, e.g. `"dc-server"`.
-/// `ca_cert_path`: null-terminated path to the CA certificate PEM file.
+/// `ca_cert_path`: null-terminated path to the CA certificate PEM file, or
+///   empty for the system trust store.
 /// `cache_blocks`: number of blocks to cache locally (0 = default 256).
-/// `auth_token`: pointer to 32 bytes of auth token, or null to derive from `master_key`.
-/// `auth_token_len`: length of auth_token in bytes (must be 32 if non-null, ignored if null).
-/// `master_key`: pointer to the master encryption key bytes.
+/// `vault_key`: pointer to the 32-byte vault key, which selects the volume.
+/// `vault_key_len`: length of `vault_key` in bytes (must be 32).
+/// `master_key`: pointer to the master encryption key bytes (see
+///   `fs_derive_master_key`).
 /// `master_key_len`: length of master_key in bytes (should be 32).
 ///
-/// When `auth_token` is null, the auth token is derived from `master_key` via
-/// HKDF (the original behaviour).  When `auth_token` is provided, it is used
-/// directly and `master_key` is used only for encryption.
-///
-/// Returns a pointer to an opaque handle, or null on failure (connection
-/// refused, TLS error, authentication failure, etc.).
+/// Returns a pointer to an opaque handle, or null on failure (bad arguments,
+/// connection refused, TLS error, authentication failure, etc.).
 ///
 /// # Safety
 /// - `addr`, `server_name`, and `ca_cert_path` must be valid null-terminated C strings.
-/// - `auth_token`, if non-null, must point to `auth_token_len` valid bytes.
+/// - `vault_key` must point to `vault_key_len` valid bytes.
 /// - `master_key` must point to `master_key_len` valid bytes.
 #[no_mangle]
 pub unsafe extern "C" fn fs_create_network(
@@ -223,12 +219,15 @@ pub unsafe extern "C" fn fs_create_network(
     server_name: *const c_char,
     ca_cert_path: *const c_char,
     cache_blocks: u32,
-    auth_token: *const u8,
-    auth_token_len: usize,
+    vault_key: *const u8,
+    vault_key_len: usize,
     master_key: *const u8,
     master_key_len: usize,
 ) -> *mut FsHandle {
     if master_key.is_null() || master_key_len == 0 {
+        return ptr::null_mut();
+    }
+    if vault_key.is_null() || vault_key_len != VAULT_KEY_LEN {
         return ptr::null_mut();
     }
     let addr_str = match unsafe { unsafe_cstr_to_str(addr) } {
@@ -244,19 +243,11 @@ pub unsafe extern "C" fn fs_create_network(
         None => return ptr::null_mut(),
     };
     let key_slice = unsafe { std::slice::from_raw_parts(master_key, master_key_len) };
+    let mut vault_key_bytes = [0u8; VAULT_KEY_LEN];
+    vault_key_bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(vault_key, VAULT_KEY_LEN) });
 
-    let config = if !auth_token.is_null() && auth_token_len == 32 {
-        let token_slice = unsafe { std::slice::from_raw_parts(auth_token, 32) };
-        let mut token = [0u8; 32];
-        token.copy_from_slice(token_slice);
-        NetworkBlockStoreConfig::new(addr_str, sni_str)
-            .ca_cert(ca_str)
-            .auth_token_raw(token)
-    } else {
-        NetworkBlockStoreConfig::new(addr_str, sni_str)
-            .ca_cert(ca_str)
-            .auth_token(key_slice)
-    };
+    let config = NetworkBlockStoreConfig::new(addr_str, sni_str, vault_key_bytes).ca_cert(ca_str);
+    vault_key_bytes.zeroize();
 
     let net_store = match crate::network_store::NetworkBlockStore::from_config(config) {
         Ok(s) => s,
@@ -706,6 +697,67 @@ pub unsafe extern "C" fn fs_blake3(data: *const u8, data_len: usize, out: *mut u
     let hash = blake3::hash(input);
     unsafe { std::ptr::copy_nonoverlapping(hash.as_bytes().as_ptr(), out, 32) };
     FsErrorCode::Ok as i32
+}
+
+/// Fill `out` with a new random 32-byte vault key.
+///
+/// Returns 0 on success, or `InvalidArgument` if `out` is null.
+///
+/// # Safety
+/// `out` must point to a buffer of at least 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fs_generate_vault_key(out: *mut u8) -> i32 {
+    if out.is_null() {
+        return FsErrorCode::InvalidArgument as i32;
+    }
+    let mut key = crypto::generate_vault_key();
+    unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), out, VAULT_KEY_LEN) };
+    key.zeroize();
+    FsErrorCode::Ok as i32
+}
+
+/// Derive a vault's 32-byte master key from its password and vault key
+/// (Argon2id; deliberately slow, so call it off the main thread).
+///
+/// Returns 0 on success, or `InvalidArgument` if a pointer is null or
+/// `vault_key_len` isn't 32.
+///
+/// # Safety
+/// - `password` must point to `password_len` valid bytes (it may be empty).
+/// - `vault_key` must point to `vault_key_len` valid bytes.
+/// - `out` must point to a buffer of at least 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn fs_derive_master_key(
+    password: *const u8,
+    password_len: usize,
+    vault_key: *const u8,
+    vault_key_len: usize,
+    out: *mut u8,
+) -> i32 {
+    if (password.is_null() && password_len != 0)
+        || vault_key.is_null()
+        || vault_key_len != VAULT_KEY_LEN
+        || out.is_null()
+    {
+        return FsErrorCode::InvalidArgument as i32;
+    }
+    let password = if password_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(password, password_len) }
+    };
+    let mut vault_key_bytes = [0u8; VAULT_KEY_LEN];
+    vault_key_bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(vault_key, VAULT_KEY_LEN) });
+    let result = crypto::derive_master_key(password, &vault_key_bytes);
+    vault_key_bytes.zeroize();
+    match result {
+        Ok(mut key) => {
+            unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), out, 32) };
+            key.zeroize();
+            FsErrorCode::Ok as i32
+        }
+        Err(e) => FsErrorCode::from(&e) as i32,
+    }
 }
 
 /// Free a string previously returned by `fs_list_root`.

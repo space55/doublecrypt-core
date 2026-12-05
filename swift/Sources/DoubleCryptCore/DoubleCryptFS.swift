@@ -179,52 +179,40 @@ public final class DoubleCryptFS {
         return DoubleCryptFS(handle: handle)
     }
 
-    /// Connect to a remote `doublecrypt-server` over TLS.
+    /// Connect to a remote `doublecrypt-server`.
     ///
-    /// The server address, TLS server name (SNI), and a CA certificate are
-    /// required.  A local write-back LRU cache sits in front of the network
-    /// store.
+    /// The vault key selects the volume and authorizes access; the master
+    /// key (see ``deriveMasterKey(password:vaultKey:)``) encrypts the data
+    /// and never leaves this process. A local write-back LRU cache sits in
+    /// front of the network store.
     ///
     /// - Parameters:
-    ///   - addr: Server address, e.g. `"10.0.0.5:9100"`.
+    ///   - addr: Server address: `"host:port"` for TCP or a `wss://` URL for WebSockets.
     ///   - serverName: TLS SNI hostname, e.g. `"dc-server"`.
-    ///   - caCertPath: Path to the CA certificate PEM file used to verify the server.
+    ///   - caCertPath: Path to the CA certificate PEM file, or empty for the system trust store.
     ///   - cacheBlocks: Number of blocks to cache locally. Pass 0 for the default (256).
-    ///   - authToken: 32-byte auth token for the server. Pass `nil` to derive automatically from `key` via HKDF.
-    ///   - key: 32-byte master encryption key (used for data encryption).
+    ///   - vaultKey: The vault's 32-byte vault key.
+    ///   - key: 32-byte master encryption key.
     public static func connectToServer(
         addr: String,
         serverName: String,
         caCertPath: String,
         cacheBlocks: UInt32 = 0,
-        authToken: Data? = nil,
+        vaultKey: Data,
         key: Data
     ) throws -> DoubleCryptFS {
+        guard vaultKey.count == vaultKeyLength else { throw DoubleCryptError.invalidArgument }
         let handle: OpaquePointer? = key.withUnsafeBytes { keyBuf -> OpaquePointer? in
-            guard let keyPtr = keyBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return nil
-            }
-            if let authToken = authToken {
-                return authToken.withUnsafeBytes { tokenBuf -> OpaquePointer? in
-                    guard let tokenPtr = tokenBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                        return nil
-                    }
-                    return addr.withCString { cAddr in
-                        serverName.withCString { cSni in
-                            caCertPath.withCString { cCa in
-                                fs_create_network(cAddr, cSni, cCa, cacheBlocks,
-                                                  tokenPtr, UInt(tokenBuf.count),
-                                                  keyPtr, UInt(keyBuf.count))
-                            }
-                        }
-                    }
+            vaultKey.withUnsafeBytes { vaultKeyBuf -> OpaquePointer? in
+                guard let keyPtr = keyBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let vaultKeyPtr = vaultKeyBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return nil
                 }
-            } else {
                 return addr.withCString { cAddr in
                     serverName.withCString { cSni in
                         caCertPath.withCString { cCa in
                             fs_create_network(cAddr, cSni, cCa, cacheBlocks,
-                                              nil, 0,
+                                              vaultKeyPtr, UInt(vaultKeyBuf.count),
                                               keyPtr, UInt(keyBuf.count))
                         }
                     }
@@ -351,6 +339,49 @@ public final class DoubleCryptFS {
     /// preventing an attacker from determining how much data is stored.
     public func scrubFreeBlocks() throws {
         try check(fs_scrub_free_blocks(handle))
+    }
+
+    // MARK: - Keys
+
+    /// Length of a vault key, in bytes.
+    public static let vaultKeyLength = 32
+
+    /// Generate a new random 32-byte vault key.
+    public static func generateVaultKey() throws -> Data {
+        var out = Data(count: vaultKeyLength)
+        let rc = out.withUnsafeMutableBytes { outPtr in
+            fs_generate_vault_key(outPtr.baseAddress?.assumingMemoryBound(to: UInt8.self))
+        }
+        if rc != 0 {
+            throw DoubleCryptError(rawValue: rc) ?? .internalError
+        }
+        return out
+    }
+
+    /// Derive a vault's 32-byte master key from its password and vault key.
+    ///
+    /// Uses Argon2id (64 MiB, deliberately slow), so call it off the main thread.
+    public static func deriveMasterKey(password: String, vaultKey: Data) throws -> Data {
+        guard vaultKey.count == vaultKeyLength else { throw DoubleCryptError.invalidArgument }
+        let passwordBytes = Data(password.utf8)
+        var out = Data(count: 32)
+        let rc = passwordBytes.withUnsafeBytes { passwordPtr in
+            vaultKey.withUnsafeBytes { vaultKeyPtr in
+                out.withUnsafeMutableBytes { outPtr in
+                    fs_derive_master_key(
+                        passwordPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        UInt(passwordBytes.count),
+                        vaultKeyPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        UInt(vaultKey.count),
+                        outPtr.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                    )
+                }
+            }
+        }
+        if rc != 0 {
+            throw DoubleCryptError(rawValue: rc) ?? .internalError
+        }
+        return out
     }
 
     // MARK: - Hashing
