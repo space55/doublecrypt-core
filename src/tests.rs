@@ -1282,3 +1282,23 @@ fn test_mount_falls_back_when_newest_root_pointer_is_bad() {
         "{err:?}"
     );
 }
+
+#[test]
+fn test_space_info_tracks_usage() {
+    let (mut fs, _, _) = make_fs();
+    let before = fs.space_info();
+    assert_eq!(before.total_blocks, 1024);
+    assert!(before.available_blocks > 900 && before.available_blocks < 1024);
+
+    // Buffered writes count against available space before they're flushed.
+    let data = vec![1u8; 10 * before.bytes_per_block as usize];
+    fs.create_file("f").unwrap();
+    fs.write_file("f", 0, &data).unwrap();
+    let buffered = fs.space_info();
+    assert!(buffered.available_blocks <= before.available_blocks - 10);
+
+    fs.sync().unwrap();
+    let flushed = fs.space_info();
+    assert!(flushed.available_blocks <= before.available_blocks - 10);
+    assert!(flushed.available_blocks >= before.available_blocks - 15);
+}

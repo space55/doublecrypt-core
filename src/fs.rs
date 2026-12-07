@@ -58,6 +58,10 @@ const CHUNK_CACHE_CAPACITY: usize = 512;
 /// look sequential.
 const READ_AHEAD_CHUNKS: usize = 32;
 
+/// Free blocks held back from `space_info`'s available count for the
+/// metadata each commit rewrites (directory chain, superblock, allocation map).
+const COMMIT_RESERVE_BLOCKS: u64 = 64;
+
 /// Tracks one ancestor directory during path resolution, used by
 /// `commit_cow_chain` to propagate CoW writes back to the root.
 struct AncestorEntry {
@@ -1040,6 +1044,29 @@ impl FilesystemCore {
         self.store.sync()
     }
 
+    /// Report the filesystem's capacity for `statfs`.
+    ///
+    /// Counts are in units of file data chunks: `bytes_per_block` is how many
+    /// bytes of file data one block holds. `available_blocks` leaves out
+    /// blocks already promised to buffered writes and a reserve for the
+    /// metadata that commits rewrite, so a copy that fits by this count
+    /// shouldn't run out of space.
+    pub fn space_info(&self) -> SpaceInfo {
+        let buffered: u64 = self
+            .write_buffer
+            .values()
+            .map(|d| d.dirty_chunks.len() as u64)
+            .sum();
+        SpaceInfo {
+            bytes_per_block: max_chunk_payload(self.store.block_size()) as u64,
+            total_blocks: self.store.total_blocks(),
+            available_blocks: self
+                .allocator
+                .free_count()
+                .saturating_sub(buffered + COMMIT_RESERVE_BLOCKS),
+        }
+    }
+
     /// Returns the number of free blocks in the allocator.
     #[cfg(test)]
     pub fn free_block_count(&self) -> u64 {
@@ -1732,6 +1759,14 @@ impl FilesystemCore {
         }
         Ok(())
     }
+}
+
+/// Capacity figures returned by [`FilesystemCore::space_info`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceInfo {
+    pub bytes_per_block: u64,
+    pub total_blocks: u64,
+    pub available_blocks: u64,
 }
 
 /// Return type for directory listings (used by FFI and public API).

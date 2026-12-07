@@ -333,6 +333,16 @@ public final class DoubleCryptFS {
         return (size: outSize, isDirectory: outKind == 1, inodeId: outInodeId)
     }
 
+    /// Capacity for reporting free space: bytes of file data per block, the
+    /// total number of blocks, and how many are available for new data.
+    public func spaceInfo() throws -> (bytesPerBlock: UInt64, totalBlocks: UInt64, availableBlocks: UInt64) {
+        var bytesPerBlock: UInt64 = 0
+        var totalBlocks: UInt64 = 0
+        var availableBlocks: UInt64 = 0
+        try check(fs_space_info(handle, &bytesPerBlock, &totalBlocks, &availableBlocks))
+        return (bytesPerBlock, totalBlocks, availableBlocks)
+    }
+
     /// Fill all unused blocks with cryptographically random data.
     ///
     /// This ensures that free space is indistinguishable from ciphertext,

@@ -245,7 +245,8 @@ pub unsafe extern "C" fn fs_create_network(
     };
     let key_slice = unsafe { std::slice::from_raw_parts(master_key, master_key_len) };
     let mut vault_key_bytes = [0u8; VAULT_KEY_LEN];
-    vault_key_bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(vault_key, VAULT_KEY_LEN) });
+    vault_key_bytes
+        .copy_from_slice(unsafe { std::slice::from_raw_parts(vault_key, VAULT_KEY_LEN) });
 
     let config = NetworkBlockStoreConfig::new(addr_str, sni_str, vault_key_bytes).ca_cert(ca_str);
     vault_key_bytes.zeroize();
@@ -681,6 +682,34 @@ pub unsafe extern "C" fn fs_scrub_free_blocks(handle: *mut FsHandle) -> i32 {
     }
 }
 
+/// Report capacity for `statfs`: how many bytes of file data a block holds,
+/// the total number of blocks, and how many are available for new data.
+///
+/// # Safety
+/// `handle` and all `out_*` pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn fs_space_info(
+    handle: *mut FsHandle,
+    out_bytes_per_block: *mut u64,
+    out_total_blocks: *mut u64,
+    out_available_blocks: *mut u64,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return FsErrorCode::InvalidArgument as i32;
+    };
+    if out_bytes_per_block.is_null() || out_total_blocks.is_null() || out_available_blocks.is_null()
+    {
+        return FsErrorCode::InvalidArgument as i32;
+    }
+    let info = h.core.space_info();
+    unsafe {
+        *out_bytes_per_block = info.bytes_per_block;
+        *out_total_blocks = info.total_blocks;
+        *out_available_blocks = info.available_blocks;
+    }
+    FsErrorCode::Ok as i32
+}
+
 /// Progress callback for `fs_scrub_free_blocks_with_progress`.
 ///
 /// Receives the caller's `context`, the number of blocks written so far, and
@@ -785,7 +814,8 @@ pub unsafe extern "C" fn fs_derive_master_key(
         unsafe { std::slice::from_raw_parts(password, password_len) }
     };
     let mut vault_key_bytes = [0u8; VAULT_KEY_LEN];
-    vault_key_bytes.copy_from_slice(unsafe { std::slice::from_raw_parts(vault_key, VAULT_KEY_LEN) });
+    vault_key_bytes
+        .copy_from_slice(unsafe { std::slice::from_raw_parts(vault_key, VAULT_KEY_LEN) });
     let result = crypto::derive_master_key(password, &vault_key_bytes);
     vault_key_bytes.zeroize();
     match result {
