@@ -65,7 +65,7 @@ Any failure comes back as an `ErrorResponse` with a message. The client turns it
 ## Authentication
 
 1. The client connects and sends `Authenticate { auth_token: vault_key }`. The vault key must be exactly 32 bytes.
-2. The server computes `BLAKE3(vault_key)` and finds the one EBS volume in its availability zone tagged `auth_token_hash=<hex>` with status `available`, attaches it, and opens it. In static mode, it compares the hash with the one it was started with.
+2. The server computes `BLAKE3(vault_key)` and finds the one EBS volume in its availability zone tagged `auth_token_hash=<hex>`. If the volume is still attached, for example because the client's previous connection just closed and its detach hasn't finished, the server waits up to 20 seconds for it to become `available`. Then it attaches the volume and opens it. In static mode, it compares the hash with the one it was started with.
 3. On success it answers `AuthenticateResponse`. On any failure it answers with the generic error `"authentication failed"` and closes the connection: one attempt per connection, and no hint about whether the volume exists or is in use.
 
 A volume can only be attached to one connection at a time, so a vault can only be mounted from one place at a time. When the connection closes, the server syncs and detaches the volume.
@@ -90,7 +90,7 @@ Because the server runs the requests in a batch concurrently, their order within
 
 ## Reconnection
 
-If an operation fails (an I/O error, a timeout, a closed connection, or an error response), the client opens a new connection, authenticates again, and retries the whole operation once. If that fails too, the error is returned. The server detaches the volume when the old connection closes, so a reconnect can briefly fail with "authentication failed" while the detach and reattach happen.
+If an operation fails (an I/O error, a timeout, a closed connection, or an error response), the client opens a new connection, authenticates again, and retries the whole operation once. If that fails too, the error is returned. The server detaches the volume when the old connection closes; the new connection's `Authenticate` waits for that detach to finish (up to 20 seconds), so reconnecting can take a few seconds.
 
 ## Compatibility
 

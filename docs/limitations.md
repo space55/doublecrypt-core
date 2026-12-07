@@ -20,7 +20,7 @@ There are no permissions, owners, extended attributes, symbolic or hard links, o
 
 ### One mount at a time
 
-The server attaches a vault's volume to one connection at a time, so a vault can't be mounted from two places at once. The library itself has no locking either: two `FilesystemCore` instances on the same store would overwrite each other's commits.
+The server attaches a vault's volume to one connection at a time, so a vault can't be mounted from two places at once. A second connection waits up to 20 seconds for the volume to free up before it's refused. The library itself has no locking either: two `FilesystemCore` instances on the same store would overwrite each other's commits.
 
 ### Unix-only local stores
 
