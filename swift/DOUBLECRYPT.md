@@ -38,7 +38,8 @@ Or, in another Swift package, add a local dependency:
 ```swift
 import DoubleCryptCore
 
-// A 32-byte encryption key. In production, derive from a passphrase via Argon2 / scrypt.
+// A 32-byte master key. For a vault, derive it from the password and vault key
+// (see "Keys" below); deriveMasterKey is slow on purpose, so call it off the main thread.
 let key: Data = ...  // exactly 32 bytes
 
 // Option A: Create a new encrypted image file (4 MiB = 64 blocks × 64 KiB)
@@ -61,19 +62,30 @@ try fs.mount()              // read existing root pointers — call after open
 let fs = try DoubleCryptFS.createInMemory(totalBlocks: 64, key: key)
 try fs.initFilesystem()
 
-// Option D: Connect to a remote doublecrypt-server over TLS
+// Option D: Connect to a remote doublecrypt-server
 let fs = try DoubleCryptFS.connectToServer(
-    addr: "10.0.0.5:9100",      // server address
-    serverName: "dc-server",     // TLS SNI hostname
-    caCertPath: "/path/to/ca.pem", // CA certificate for server verification
-    cacheBlocks: 256,            // local LRU cache size (0 = default 256)
-    key: key
+    addr: "wss://storagecdn.doublecrypt.dev/", // "host:port" for TLS over TCP, or a wss:// URL
+    serverName: "",              // TLS name; empty = the URL's host
+    caCertPath: "",              // CA PEM file; empty = the system's trusted roots
+    cacheBlocks: 0,              // write-back block cache size (0 = default 256)
+    vaultKey: vaultKey,          // the vault's 32-byte vault key
+    key: key                     // the master key derived from the password
 )
-try fs.mount()                   // read existing root pointers from remote store
+try fs.mount()                   // or initFilesystem() for a new vault
 ```
 
-> **Network mode** uses key-derived authentication (HKDF) — no separate credentials needed.
-> A local write-back LRU cache sits in front of the TLS connection for performance.
+> **Network mode** authenticates with the vault key, which selects the server volume and
+> authorizes access. The password and master key never leave the device.
+> A write-back block cache always sits in front of the connection; see
+> `docs/limitations.md` in the repository for how it affects crash safety.
+
+### Keys
+
+```swift
+let vaultKey = try DoubleCryptFS.generateVaultKey()   // 32 random bytes; keep it safe
+let key = try DoubleCryptFS.deriveMasterKey(password: "correct horse", vaultKey: vaultKey)
+let hash = try DoubleCryptFS.blake3(vaultKey)         // the server's volume tag
+```
 
 ### File Operations
 
@@ -142,8 +154,23 @@ The `DoubleCryptFS` instance is freed automatically when it goes out of scope (`
 
 ```swift
 // Fill all free blocks with random data so free space is indistinguishable
-// from ciphertext. Run periodically or after bulk deletes.
+// from ciphertext. Run after formatting, or after bulk deletes.
 try fs.scrubFreeBlocks()
+
+// The same, with progress; return false to stop early (the vault stays valid).
+try fs.scrubFreeBlocks { done, total in
+    print("\(done) of \(total) blocks")
+    return true
+}
+```
+
+### Space
+
+```swift
+// For reporting free space: bytes of file data per block, total blocks,
+// and blocks available for new data.
+let (bytesPerBlock, totalBlocks, availableBlocks) = try fs.spaceInfo()
+let freeBytes = availableBlocks * bytesPerBlock
 ```
 
 ### Error Handling
@@ -170,9 +197,9 @@ Error cases:
 | `.noSpace`           | Block store is full                                                  |
 | `.invalidArgument`   | Null pointer, bad name, or invalid parameter                         |
 | `.notInitialized`    | Called `mount()` on unformatted image, or operated before init/mount |
-| `.ioError`           | Disk I/O failure                                                     |
+| `.ioError`           | Couldn't create the handle: open, connect, or authenticate failed     |
 | `.cryptoError`       | Decryption failed (wrong key or corrupted data)                      |
-| `.internalError`     | Serialization or unexpected internal failure                         |
+| `.internalError`     | Serialization, network, or unexpected internal failure               |
 | `.bufferTooSmall`    | Read buffer too small (should not occur via Swift wrapper)           |
 | `.notAFile`          | Tried to read/write a directory                                      |
 | `.notADirectory`     | Tried to list a file                                                 |
@@ -216,3 +243,6 @@ createOnDisk / open
 - **Block size**: fixed at creation time (default 64 KiB). Cannot be changed after.
 - **Concurrency**: the `DoubleCryptFS` handle is **not** thread-safe. Serialize access or use one handle per thread/actor.
 - **Key size**: exactly 32 bytes.
+- **File size**: about 536 MB per file, and about 2,000 entries per directory, with 64 KiB blocks. See `docs/limitations.md`.
+
+More detail on every function is in `docs/ffi-and-swift.md`, and on the filesystem in `docs/`.

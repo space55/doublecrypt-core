@@ -9,7 +9,7 @@
 //! - [`block_store`] – Block store trait and local implementations
 //! - [`cached_store`] – Write-back LRU cache for any `BlockStore`
 //! - [`proto`] – Shared protobuf types for the block-store wire protocol
-//! - [`network_store`] – mTLS network-backed block store *(feature: `network`)*
+//! - [`network_store`] – Client for `doublecrypt-server` over TLS or WebSocket
 //! - [`allocator`] – Slot/block allocator
 //! - [`crypto`] – AEAD encryption engine (ChaCha20-Poly1305)
 //! - [`codec`] – Object serialization/encryption helpers
@@ -18,6 +18,9 @@
 //! - [`fs`] – High-level filesystem operations
 //! - [`ffi`] – C ABI for Swift interop
 //! - [`error`] – Error types
+//!
+//! The `docs/` directory in the repository describes the design, on-disk
+//! format, cryptography, and wire protocol in detail.
 
 pub mod allocator;
 pub mod block_store;
