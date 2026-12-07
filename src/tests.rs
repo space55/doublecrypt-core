@@ -944,3 +944,54 @@ fn test_scrub_on_full_store_is_noop() {
     // Scrub should succeed even with zero free blocks.
     fs.scrub_free_blocks().unwrap();
 }
+
+#[test]
+fn test_scrub_reports_progress_and_fills_every_free_block() {
+    let (mut fs, store, _) = make_fs();
+    let free_before = fs.free_block_count();
+
+    let mut reports = Vec::new();
+    fs.scrub_free_blocks_with_progress(|done, total| {
+        reports.push((done, total));
+        std::ops::ControlFlow::Continue(())
+    })
+    .unwrap();
+
+    assert_eq!(reports.first(), Some(&(0, free_before)));
+    assert_eq!(reports.last(), Some(&(free_before, free_before)));
+    assert!(reports.windows(2).all(|w| w[0].0 < w[1].0));
+
+    // Only the unused root pointer slot may still be zeroes.
+    let zero_blocks = (0..store.total_blocks())
+        .filter(|&id| store.read_block(id).unwrap().iter().all(|&b| b == 0))
+        .count();
+    assert!(zero_blocks <= 1, "{zero_blocks} blocks were left as zeroes");
+}
+
+#[test]
+fn test_scrub_stops_when_asked_and_leaves_fs_valid() {
+    let (mut fs, store, crypto) = make_fs();
+    fs.create_file("keep.txt").unwrap();
+    fs.write_file("keep.txt", 0, b"important data").unwrap();
+    fs.sync().unwrap();
+    let free_before = fs.free_block_count();
+
+    let mut last_done = 0;
+    fs.scrub_free_blocks_with_progress(|done, _| {
+        last_done = done;
+        if done > 0 {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    })
+    .unwrap();
+    assert!(last_done > 0 && last_done < free_before);
+
+    let mut reopened = FilesystemCore::new(store, crypto);
+    reopened.open().unwrap();
+    assert_eq!(
+        reopened.read_file("keep.txt", 0, 100).unwrap(),
+        b"important data"
+    );
+}

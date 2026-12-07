@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1029,11 +1030,23 @@ impl FilesystemCore {
     ///
     /// Uses batch writes when the block store supports them.
     pub fn scrub_free_blocks(&mut self) -> FsResult<()> {
+        self.scrub_free_blocks_with_progress(|_, _| ControlFlow::Continue(()))
+    }
+
+    /// Like [`scrub_free_blocks`](Self::scrub_free_blocks), but calls
+    /// `progress(blocks_done, blocks_total)` after each batch. Returning
+    /// `ControlFlow::Break` stops early; the filesystem stays valid, with the
+    /// remaining free blocks left as they were.
+    pub fn scrub_free_blocks_with_progress(
+        &mut self,
+        mut progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+    ) -> FsResult<()> {
         self.flush_all()?;
 
         let free_ids = self.allocator.free_block_ids();
-        if free_ids.is_empty() {
-            return Ok(());
+        let total = free_ids.len() as u64;
+        if progress(0, total).is_break() || free_ids.is_empty() {
+            return self.store.sync();
         }
 
         let bs = self.store.block_size();
@@ -1041,15 +1054,18 @@ impl FilesystemCore {
 
         // Write in batches to amortise call overhead and enable pipelined I/O.
         const BATCH: usize = 64;
+        let mut buf = vec![0u8; bs * BATCH];
+        let mut done = 0u64;
         for chunk in free_ids.chunks(BATCH) {
-            let mut pairs: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunk.len());
-            for &id in chunk {
-                let mut buf = vec![0u8; bs];
-                rng.fill_bytes(&mut buf);
-                pairs.push((id, buf));
-            }
-            let refs: Vec<(u64, &[u8])> = pairs.iter().map(|(id, d)| (*id, d.as_slice())).collect();
+            let buf = &mut buf[..bs * chunk.len()];
+            rng.fill_bytes(buf);
+            let refs: Vec<(u64, &[u8])> = chunk.iter().copied().zip(buf.chunks(bs)).collect();
             self.store.write_blocks(&refs)?;
+
+            done += chunk.len() as u64;
+            if progress(done, total).is_break() {
+                break;
+            }
         }
 
         self.store.sync()

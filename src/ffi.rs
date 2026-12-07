@@ -14,7 +14,8 @@
 //! - For `fs_read_file`, the caller provides the output buffer and its capacity.
 
 use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::ops::ControlFlow;
+use std::os::raw::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 
@@ -675,6 +676,43 @@ pub unsafe extern "C" fn fs_scrub_free_blocks(handle: *mut FsHandle) -> i32 {
         return FsErrorCode::InvalidArgument as i32;
     };
     match h.core.scrub_free_blocks() {
+        Ok(()) => FsErrorCode::Ok as i32,
+        Err(ref e) => FsErrorCode::from(e) as i32,
+    }
+}
+
+/// Progress callback for `fs_scrub_free_blocks_with_progress`.
+///
+/// Receives the caller's `context`, the number of blocks written so far, and
+/// the total. Return 0 to continue or any other value to stop.
+pub type FsProgressCallback =
+    Option<unsafe extern "C" fn(context: *mut c_void, done: u64, total: u64) -> i32>;
+
+/// Fill all unused blocks with cryptographically random data, reporting
+/// progress after each batch.
+///
+/// If the callback asks to stop, the remaining free blocks are left as they
+/// were and the call still returns 0: the filesystem stays valid.
+///
+/// # Safety
+/// `handle` must be a valid pointer. `callback` is called on this thread
+/// with `context`, which must stay valid for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn fs_scrub_free_blocks_with_progress(
+    handle: *mut FsHandle,
+    callback: FsProgressCallback,
+    context: *mut c_void,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return FsErrorCode::InvalidArgument as i32;
+    };
+    let result = h
+        .core
+        .scrub_free_blocks_with_progress(|done, total| match callback {
+            Some(cb) if unsafe { cb(context, done, total) } != 0 => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+    match result {
         Ok(()) => FsErrorCode::Ok as i32,
         Err(ref e) => FsErrorCode::from(e) as i32,
     }

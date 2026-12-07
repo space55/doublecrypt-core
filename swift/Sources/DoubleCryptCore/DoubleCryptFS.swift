@@ -341,6 +341,21 @@ public final class DoubleCryptFS {
         try check(fs_scrub_free_blocks(handle))
     }
 
+    /// Fill all unused blocks with random data, calling `progress` with
+    /// (blocks written, total blocks) after each batch. Return `false` from
+    /// `progress` to stop early; the filesystem stays valid.
+    public func scrubFreeBlocks(progress: (UInt64, UInt64) -> Bool) throws {
+        try withoutActuallyEscaping(progress) { progress in
+            var progress = progress
+            _ = try withUnsafeMutablePointer(to: &progress) { context in
+                try check(fs_scrub_free_blocks_with_progress(handle, { context, done, total in
+                    let progress = context!.assumingMemoryBound(to: ((UInt64, UInt64) -> Bool).self)
+                    return progress.pointee(done, total) ? 0 : 1
+                }, context))
+            }
+        }
+    }
+
     // MARK: - Keys
 
     /// Length of a vault key, in bytes.
