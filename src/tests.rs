@@ -995,3 +995,242 @@ fn test_scrub_stops_when_asked_and_leaves_fs_valid() {
         b"important data"
     );
 }
+
+// ── Round trips and mounting ──
+
+/// A store that counts calls, each of which is one round trip on a network
+/// store.
+struct CountingStore {
+    inner: MemoryBlockStore,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingStore {
+    fn new(total_blocks: u64) -> Self {
+        Self {
+            inner: MemoryBlockStore::new(DEFAULT_BLOCK_SIZE, total_blocks),
+            calls: Default::default(),
+        }
+    }
+
+    fn take_calls(&self) -> usize {
+        self.calls.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn count(&self) {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl BlockStore for CountingStore {
+    fn block_size(&self) -> usize {
+        self.inner.block_size()
+    }
+    fn total_blocks(&self) -> u64 {
+        self.inner.total_blocks()
+    }
+    fn read_block(&self, block_id: u64) -> crate::error::FsResult<Vec<u8>> {
+        self.count();
+        self.inner.read_block(block_id)
+    }
+    fn write_block(&self, block_id: u64, data: &[u8]) -> crate::error::FsResult<()> {
+        self.count();
+        self.inner.write_block(block_id, data)
+    }
+    fn read_blocks(&self, block_ids: &[u64]) -> crate::error::FsResult<Vec<Vec<u8>>> {
+        self.count();
+        block_ids.iter().map(|&id| self.inner.read_block(id)).collect()
+    }
+    fn sync(&self) -> crate::error::FsResult<()> {
+        self.count();
+        self.inner.sync()
+    }
+    fn write_blocks(&self, blocks: &[(u64, &[u8])]) -> crate::error::FsResult<()> {
+        self.count();
+        for &(id, data) in blocks {
+            self.inner.write_block(id, data)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn test_operations_use_few_round_trips() {
+    let store = Arc::new(CountingStore::new(4096));
+    let crypto = Arc::new(ChaChaEngine::generate().unwrap());
+    let mut fs = FilesystemCore::new(store.clone(), crypto.clone());
+    fs.init_filesystem().unwrap();
+    fs.create_directory("dir").unwrap();
+    for i in 0..40 {
+        fs.create_file(&format!("dir/f{i}")).unwrap();
+    }
+    let data: Vec<u8> = (0..2_000_000u32).map(|i| i as u8).collect();
+    fs.create_file("big").unwrap();
+    fs.write_file("big", 0, &data).unwrap();
+    fs.sync().unwrap();
+    store.take_calls();
+
+    // A metadata change: one batch of objects, then the root pointer.
+    fs.create_file("dir/new").unwrap();
+    assert_eq!(store.take_calls(), 2, "create_file");
+
+    // Overwriting part of a chunk reads it, then flushing is one commit and
+    // a sync.
+    fs.write_file("big", 10, b"changed").unwrap();
+    fs.sync().unwrap();
+    assert_eq!(store.take_calls(), 4, "write + sync");
+
+    // Mounting: reserved blocks, superblock, allocation map.
+    let mut fs = FilesystemCore::new(store.clone(), crypto);
+    fs.open().unwrap();
+    assert_eq!(store.take_calls(), 3, "open");
+
+    // Listing a directory fetches every entry's inode at once, after one
+    // request per object on the (cold) path: root inode and page, then the
+    // directory's inode and page.
+    let entries = fs.list_directory("dir").unwrap();
+    assert_eq!(entries.len(), 41);
+    assert_eq!(store.take_calls(), 4 + 1, "list_directory");
+
+    // Reading a 2 MB file is one request for its extent map and one for all
+    // of its data.
+    fs.stat("big").unwrap();
+    store.take_calls();
+    let read = fs.read_file("big", 0, data.len()).unwrap();
+    assert_eq!(&read[..10], &data[..10]);
+    assert_eq!(&read[10..17], b"changed");
+    assert_eq!(&read[17..], &data[17..]);
+    assert_eq!(store.take_calls(), 2, "read_file");
+}
+
+#[test]
+fn test_sequential_reads_are_read_ahead() {
+    let store = Arc::new(CountingStore::new(4096));
+    let crypto = Arc::new(ChaChaEngine::generate().unwrap());
+    let mut fs = FilesystemCore::new(store.clone(), crypto);
+    fs.init_filesystem().unwrap();
+    let data: Vec<u8> = (0..4_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs.create_file("f").unwrap();
+    fs.write_file("f", 0, &data).unwrap();
+    fs.sync().unwrap();
+    fs.read_file("f", 0, 1).unwrap(); // warm the metadata cache
+    store.take_calls();
+
+    // 128 KiB reads, as the kernel issues them.
+    let mut read = data[..1].to_vec();
+    let mut offset = 1;
+    while offset < data.len() {
+        let chunk = fs.read_file("f", offset as u64, 128 * 1024).unwrap();
+        offset += chunk.len();
+        read.extend(chunk);
+    }
+    assert_eq!(read, data);
+    let calls = store.take_calls();
+    assert!(calls <= 3, "{calls} requests for 31 sequential reads");
+}
+
+#[test]
+fn test_mount_from_allocation_map_matches_tree_walk() {
+    let (mut fs, store, crypto) = make_fs();
+    fs.create_directory("a").unwrap();
+    fs.create_directory("a/b").unwrap();
+    for i in 0..10 {
+        let path = format!("a/b/f{i}");
+        fs.create_file(&path).unwrap();
+        fs.write_file(&path, 0, &vec![i as u8; 100_000]).unwrap();
+    }
+    fs.remove_file("a/b/f3").unwrap();
+    fs.rename("a/b/f4", "a/g").unwrap();
+    fs.sync().unwrap();
+    let before = fs.allocated_block_ids();
+
+    let mut from_map = FilesystemCore::new(store.clone(), crypto.clone());
+    from_map.open().unwrap();
+    assert_eq!(from_map.allocated_block_ids(), before);
+
+    // Rewrite the superblock in the old layout, without the map, so that
+    // mounting walks the tree instead.
+    rewrite_superblock_as_v1(&store, &crypto);
+    let mut walked = FilesystemCore::new(store.clone(), crypto.clone());
+    walked.open().unwrap();
+    let walked_ids = walked.allocated_block_ids();
+    // The map also accounts for its own blocks.
+    assert!(walked_ids.iter().all(|id| before.contains(id)));
+    assert_eq!(before.len() - walked_ids.len(), 1);
+
+    // The walked mount still works, and its next commit writes a map.
+    assert_eq!(walked.read_file("a/g", 0, 10).unwrap(), vec![4u8; 10]);
+    walked.create_file("after").unwrap();
+    let mut reopened = FilesystemCore::new(store, crypto);
+    reopened.open().unwrap();
+    assert_eq!(reopened.allocated_block_ids(), walked.allocated_block_ids());
+    assert_eq!(reopened.list_directory("").unwrap().len(), 2);
+
+    // New inodes keep getting fresh IDs after a mount.
+    reopened.create_file("later").unwrap();
+    let ids: std::collections::HashSet<u64> = reopened
+        .list_directory("")
+        .unwrap()
+        .iter()
+        .map(|e| e.inode_id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+}
+
+/// Replace the current superblock with one in the pre-allocation-map layout.
+fn rewrite_superblock_as_v1(store: &Arc<MemoryBlockStore>, crypto: &Arc<ChaChaEngine>) {
+    use crate::codec::{decrypt_block_to_plaintext, prepare_encrypted_block, ObjectCodec, PostcardCodec};
+    use crate::model::{ObjectKind, Superblock, SuperblockV1, BLOCK_ROOT_POINTER_A, BLOCK_ROOT_POINTER_B};
+    use crate::transaction::TransactionManager;
+
+    let codec = PostcardCodec;
+    let (mut rp, was_b) = TransactionManager::recover_latest(store.as_ref(), &codec)
+        .unwrap()
+        .unwrap();
+    let sb_block = rp.superblock_ref.block_id;
+    let plaintext =
+        decrypt_block_to_plaintext(store.as_ref(), crypto.as_ref(), &codec, sb_block).unwrap();
+    let sb: Superblock = codec.deserialize_object(&plaintext).unwrap();
+    let v1 = codec
+        .serialize_object(&SuperblockV1 {
+            generation: sb.generation,
+            root_inode_ref: sb.root_inode_ref,
+        })
+        .unwrap();
+    let block = prepare_encrypted_block(
+        store.block_size(),
+        crypto.as_ref(),
+        &codec,
+        ObjectKind::Superblock,
+        &v1,
+    )
+    .unwrap();
+    store.write_block(sb_block, &block).unwrap();
+
+    rp.checksum = *blake3::hash(&v1).as_bytes();
+    let rp_bytes = codec.serialize_object(&rp).unwrap();
+    let mut block = vec![0u8; store.block_size()];
+    block[..4].copy_from_slice(&(rp_bytes.len() as u32).to_le_bytes());
+    block[4..4 + rp_bytes.len()].copy_from_slice(&rp_bytes);
+    let slot = if was_b { BLOCK_ROOT_POINTER_B } else { BLOCK_ROOT_POINTER_A };
+    store.write_block(slot, &block).unwrap();
+}
+
+#[test]
+fn test_reformatting_a_used_store() {
+    let (mut fs, store, _) = make_fs();
+    // Enough commits that both root pointer slots hold newer generations
+    // than a fresh format writes.
+    for i in 0..5 {
+        fs.create_file(&format!("old{i}")).unwrap();
+    }
+
+    let crypto = Arc::new(ChaChaEngine::generate().unwrap());
+    let mut fresh = FilesystemCore::new(store.clone(), crypto.clone());
+    fresh.init_filesystem().unwrap();
+    fresh.scrub_free_blocks().unwrap();
+
+    let mut reopened = FilesystemCore::new(store, crypto);
+    reopened.open().unwrap();
+    assert!(reopened.list_directory("").unwrap().is_empty());
+}

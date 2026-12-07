@@ -77,19 +77,7 @@ pub fn decrypt_block_to_plaintext(
     block_id: u64,
 ) -> FsResult<Vec<u8>> {
     let block = store.read_block(block_id)?;
-
-    if block.len() < 4 {
-        return Err(FsError::Deserialization("block too small".into()));
-    }
-
-    let len = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) as usize;
-    if len == 0 || 4 + len > block.len() {
-        return Err(FsError::ObjectNotFound(block_id));
-    }
-
-    let envelope_bytes = &block[4..4 + len];
-    let encrypted: EncryptedObject = codec.deserialize_object(envelope_bytes)?;
-    decrypt_object(crypto, &encrypted)
+    decrypt_block(crypto, codec, block_id, &block)
 }
 
 /// Write raw encrypted bytes (for file data chunks that are already raw bytes).
@@ -137,7 +125,17 @@ pub fn read_encrypted_raw(
     block_id: u64,
 ) -> FsResult<Vec<u8>> {
     let block = store.read_block(block_id)?;
+    decrypt_block(crypto, codec, block_id, &block)
+}
 
+/// Extract the envelope from an already-read block and decrypt it, returning
+/// the plaintext. `block_id` is only used for error reporting.
+pub fn decrypt_block(
+    crypto: &dyn CryptoEngine,
+    codec: &PostcardCodec,
+    block_id: u64,
+    block: &[u8],
+) -> FsResult<Vec<u8>> {
     if block.len() < 4 {
         return Err(FsError::Deserialization("block too small".into()));
     }

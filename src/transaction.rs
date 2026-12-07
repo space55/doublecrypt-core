@@ -1,20 +1,18 @@
 use rand::RngCore;
 
-use crate::allocator::SlotAllocator;
 use crate::block_store::BlockStore;
-use crate::codec::{write_encrypted_object, ObjectCodec, PostcardCodec};
-use crate::crypto::CryptoEngine;
+use crate::codec::{ObjectCodec, PostcardCodec};
 use crate::error::FsResult;
 use crate::model::*;
 
 /// Manages copy-on-write commits and root pointer alternation.
 ///
 /// Workflow:
-/// 1. Filesystem operations allocate new blocks and write objects.
-/// 2. When ready to commit, call `commit()` with the new superblock.
-/// 3. TransactionManager writes the superblock to a fresh block,
-///    then updates the next root pointer slot (A or B).
-/// 4. Old blocks can then be freed (deferred GC - not yet implemented).
+/// 1. Filesystem operations allocate new blocks and write objects, including
+///    a new superblock.
+/// 2. Once those writes have landed, `commit()` points the next root pointer
+///    slot (A or B) at the new superblock.
+/// 3. Blocks the old tree used can then be freed.
 pub struct TransactionManager {
     /// Current generation counter.
     generation: u64,
@@ -43,52 +41,26 @@ impl TransactionManager {
         self.generation
     }
 
-    /// Commit a new superblock.
+    /// Point the next root pointer slot (A or B) at a superblock that has
+    /// already been written to `superblock_block`, making it current.
     ///
-    /// 1. Allocate a block for the superblock.
-    /// 2. Write the encrypted superblock to that block.
-    /// 3. Write the root pointer to the next slot (A or B), unencrypted
-    ///    (root pointers are integrity-checked via BLAKE3 but not encrypted
-    ///    so we can read them without the key to find the superblock).
-    ///
-    /// Note: root pointers are written unencrypted but with a checksum.
-    /// The superblock itself is encrypted.
-    ///
-    /// Returns the block ID allocated for the superblock object.
+    /// Root pointers are written unencrypted (so they can be read without the
+    /// key to find the superblock) but carry a BLAKE3 checksum of the
+    /// superblock's plaintext. The caller must only call this once every
+    /// block the new superblock references has been written.
     pub fn commit(
         &mut self,
         store: &dyn BlockStore,
-        crypto: &dyn CryptoEngine,
         codec: &PostcardCodec,
-        allocator: &dyn SlotAllocator,
-        superblock: &Superblock,
-    ) -> FsResult<u64> {
-        self.generation += 1;
-
-        // 1. Allocate a block for the superblock object.
-        let sb_block = allocator.allocate()?;
-
-        // 2. Write encrypted superblock.
-        write_encrypted_object(
-            store,
-            crypto,
-            codec,
-            sb_block,
-            ObjectKind::Superblock,
-            superblock,
-        )?;
-
-        // 3. Build root pointer with checksum.
-        let sb_bytes = codec.serialize_object(superblock)?;
-        let checksum = blake3::hash(&sb_bytes);
-
+        superblock_block: u64,
+        superblock_checksum: [u8; 32],
+    ) -> FsResult<()> {
         let root_ptr = RootPointer {
-            generation: self.generation,
-            superblock_ref: ObjectRef::new(sb_block),
-            checksum: *checksum.as_bytes(),
+            generation: self.generation + 1,
+            superblock_ref: ObjectRef::new(superblock_block),
+            checksum: superblock_checksum,
         };
 
-        // 4. Write root pointer (unencrypted, just serialized + padded).
         let rp_bytes = codec.serialize_object(&root_ptr)?;
         let block_size = store.block_size();
         let mut block = vec![0u8; block_size];
@@ -104,8 +76,9 @@ impl TransactionManager {
         };
         store.write_block(slot, &block)?;
 
+        self.generation += 1;
         self.next_is_b = !self.next_is_b;
-        Ok(sb_block)
+        Ok(())
     }
 
     /// Try to read a root pointer from a slot. Returns None if the slot is empty/invalid.
@@ -115,18 +88,21 @@ impl TransactionManager {
         slot: u64,
     ) -> FsResult<Option<RootPointer>> {
         let block = store.read_block(slot)?;
+        Ok(Self::parse_root_pointer(codec, &block))
+    }
+
+    /// Parse a root pointer slot's contents. Returns None if it's empty/invalid.
+    pub fn parse_root_pointer(codec: &PostcardCodec, block: &[u8]) -> Option<RootPointer> {
         if block.len() < 4 {
-            return Ok(None);
+            return None;
         }
         let len = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) as usize;
         if len == 0 || 4 + len > block.len() {
-            return Ok(None);
+            return None;
         }
-        let rp_bytes = &block[4..4 + len];
-        match codec.deserialize_object::<RootPointer>(rp_bytes) {
-            Ok(rp) => Ok(Some(rp)),
-            Err(_) => Ok(None),
-        }
+        codec
+            .deserialize_object::<RootPointer>(&block[4..4 + len])
+            .ok()
     }
 
     /// Recover the latest valid root pointer by reading both slots.
@@ -137,18 +113,26 @@ impl TransactionManager {
     ) -> FsResult<Option<(RootPointer, bool)>> {
         let rp_a = Self::read_root_pointer(store, codec, BLOCK_ROOT_POINTER_A)?;
         let rp_b = Self::read_root_pointer(store, codec, BLOCK_ROOT_POINTER_B)?;
+        Ok(Self::latest(rp_a, rp_b))
+    }
 
+    /// Pick the newer of the two root pointer slots.
+    /// Returns (RootPointer, was_slot_b).
+    pub fn latest(
+        rp_a: Option<RootPointer>,
+        rp_b: Option<RootPointer>,
+    ) -> Option<(RootPointer, bool)> {
         match (rp_a, rp_b) {
             (Some(a), Some(b)) => {
                 if b.generation >= a.generation {
-                    Ok(Some((b, true)))
+                    Some((b, true))
                 } else {
-                    Ok(Some((a, false)))
+                    Some((a, false))
                 }
             }
-            (Some(a), None) => Ok(Some((a, false))),
-            (None, Some(b)) => Ok(Some((b, true))),
-            (None, None) => Ok(None),
+            (Some(a), None) => Some((a, false)),
+            (None, Some(b)) => Some((b, true)),
+            (None, None) => None,
         }
     }
 }

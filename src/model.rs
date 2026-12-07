@@ -26,6 +26,7 @@ pub enum ObjectKind {
     DirectoryPage = 4,
     ExtentMap = 5,
     FileDataChunk = 6,
+    AllocationMap = 7,
 }
 
 /// A reference to a logical object stored at a particular block.
@@ -99,6 +100,30 @@ pub struct Superblock {
     pub generation: u64,
     /// Reference to the root directory inode.
     pub root_inode_ref: ObjectRef,
+    /// Blocks holding the allocation bitmap, in order, so mounting doesn't
+    /// have to walk the whole tree. Empty for filesystems written before the
+    /// bitmap existed.
+    pub allocation_map: Vec<ObjectRef>,
+    /// Next inode ID to hand out.
+    pub next_inode_id: InodeId,
+}
+
+/// The superblock as written before it carried the allocation map. Postcard
+/// isn't self-describing, so it's tried when the current layout doesn't parse.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuperblockV1 {
+    pub generation: u64,
+    pub root_inode_ref: ObjectRef,
+}
+
+// ── Allocation map ──
+
+/// One block's worth of the allocation bitmap: bit `i` of `bits` (LSB first)
+/// is set when block `first_block + i` is in use, where `first_block` is this
+/// chunk's index times the bits per chunk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AllocationMapChunk {
+    pub bits: Vec<u8>,
 }
 
 // ── Inode ──

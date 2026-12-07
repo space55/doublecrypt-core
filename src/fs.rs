@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -10,10 +10,7 @@ use rand::RngCore;
 
 use crate::allocator::{BitmapAllocator, SlotAllocator};
 use crate::block_store::BlockStore;
-use crate::codec::{
-    decrypt_block_to_plaintext, prepare_encrypted_block, prepare_encrypted_object,
-    read_encrypted_object, read_encrypted_raw, write_encrypted_object, ObjectCodec, PostcardCodec,
-};
+use crate::codec::{decrypt_block, prepare_encrypted_block, ObjectCodec, PostcardCodec};
 use crate::crypto::CryptoEngine;
 use crate::error::{FsError, FsResult};
 use crate::model::*;
@@ -43,7 +40,23 @@ pub struct FilesystemCore {
     /// LRU cache of decrypted metadata objects (inodes, dir pages, extent maps)
     /// keyed by block ID.  Avoids repeated decrypt + deserialize on every op.
     obj_cache: RefCell<LruCache<u64, Vec<u8>>>,
+    /// LRU cache of decrypted file data chunks keyed by block ID, filled by
+    /// reads and read-ahead.
+    chunk_cache: RefCell<LruCache<u64, Vec<u8>>>,
+    /// Path and end offset of the last read, to detect sequential reads.
+    last_read: RefCell<Option<(String, u64)>>,
+    /// Encrypted blocks written by the current operation but not yet sent to
+    /// the store. They go out together in one batch when the operation
+    /// commits, so a commit costs one round trip instead of one per block.
+    staged: HashMap<u64, Vec<u8>>,
 }
+
+/// Decrypted file data chunks to keep cached (64 KiB each by default).
+const CHUNK_CACHE_CAPACITY: usize = 512;
+
+/// How many chunks past the requested range to fetch once reads of a file
+/// look sequential.
+const READ_AHEAD_CHUNKS: usize = 32;
 
 /// Tracks one ancestor directory during path resolution, used by
 /// `commit_cow_chain` to propagate CoW writes back to the root.
@@ -106,6 +119,11 @@ impl FilesystemCore {
             write_buffer: HashMap::new(),
             last_superblock_block: None,
             obj_cache: RefCell::new(LruCache::new(NonZeroUsize::new(256).unwrap())),
+            chunk_cache: RefCell::new(LruCache::new(
+                NonZeroUsize::new(CHUNK_CACHE_CAPACITY).unwrap(),
+            )),
+            last_read: RefCell::new(None),
+            staged: HashMap::new(),
         }
     }
 
@@ -126,20 +144,16 @@ impl FilesystemCore {
         let len = header_bytes.len() as u32;
         block[..4].copy_from_slice(&len.to_le_bytes());
         block[4..4 + header_bytes.len()].copy_from_slice(&header_bytes);
-        self.store.write_block(BLOCK_STORAGE_HEADER, &block)?;
+        self.stage_block(BLOCK_STORAGE_HEADER, block);
+        // Clear the slot this commit doesn't write, so a root pointer left by
+        // an earlier filesystem on this store can't outrank the new one.
+        self.stage_block(BLOCK_ROOT_POINTER_B, vec![0u8; bs]);
 
         // Create root directory inode.
         let root_inode_id = self.alloc_inode_id();
         let dir_page = DirectoryPage::new();
         let dir_page_block = self.allocator.allocate()?;
-        write_encrypted_object(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            dir_page_block,
-            ObjectKind::DirectoryPage,
-            &dir_page,
-        )?;
+        self.write_obj(dir_page_block, ObjectKind::DirectoryPage, &dir_page)?;
 
         let ts = now_secs();
         let root_inode = Inode {
@@ -152,67 +166,67 @@ impl FilesystemCore {
             modified_at: ts,
         };
         let root_inode_block = self.allocator.allocate()?;
-        write_encrypted_object(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            root_inode_block,
-            ObjectKind::Inode,
-            &root_inode,
-        )?;
+        self.write_obj(root_inode_block, ObjectKind::Inode, &root_inode)?;
 
-        // Create superblock.
-        let sb = Superblock {
-            generation: 1,
-            root_inode_ref: ObjectRef::new(root_inode_block),
-        };
-        self.superblock = Some(sb.clone());
-
-        // Commit.
-        self.txn.commit(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            &self.allocator,
-            &sb,
-        )?;
-
-        Ok(())
+        // Write the superblock and commit.
+        self.commit_superblock(ObjectRef::new(root_inode_block), Vec::new())
     }
 
     /// Open / mount an existing filesystem by recovering the latest root pointer.
     pub fn open(&mut self) -> FsResult<()> {
+        // The storage header and both root pointer slots, in one round trip.
+        let reserved = self.store.read_blocks(&[
+            BLOCK_STORAGE_HEADER,
+            BLOCK_ROOT_POINTER_A,
+            BLOCK_ROOT_POINTER_B,
+        ])?;
+
         // Verify storage header.
-        let header = self.read_storage_header()?;
+        let header = self.parse_storage_header(&reserved[0])?;
         if !header.is_valid() {
             return Err(FsError::InvalidSuperblock);
         }
 
         // Recover latest root pointer.
-        let (rp, was_b) = TransactionManager::recover_latest(self.store.as_ref(), &self.codec)?
-            .ok_or(FsError::InvalidRootPointer)?;
+        let (rp, was_b) = TransactionManager::latest(
+            TransactionManager::parse_root_pointer(&self.codec, &reserved[1]),
+            TransactionManager::parse_root_pointer(&self.codec, &reserved[2]),
+        )
+        .ok_or(FsError::InvalidRootPointer)?;
 
-        // Read superblock.
-        let sb: Superblock = read_encrypted_object(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            rp.superblock_ref.block_id,
-        )?;
-
-        // Verify checksum.
-        let sb_bytes = self.codec.serialize_object(&sb)?;
-        let checksum = blake3::hash(&sb_bytes);
-        if *checksum.as_bytes() != rp.checksum {
+        // Read and verify the superblock.
+        let sb_block_id = rp.superblock_ref.block_id;
+        let sb_block = self.store.read_block(sb_block_id)?;
+        let sb_bytes = decrypt_block(self.crypto.as_ref(), &self.codec, sb_block_id, &sb_block)?;
+        if *blake3::hash(&sb_bytes).as_bytes() != rp.checksum {
             return Err(FsError::InvalidSuperblock);
         }
+        let sb = match self.codec.deserialize_object::<Superblock>(&sb_bytes) {
+            Ok(sb) => sb,
+            Err(_) => {
+                let v1: SuperblockV1 = self.codec.deserialize_object(&sb_bytes)?;
+                Superblock {
+                    generation: v1.generation,
+                    root_inode_ref: v1.root_inode_ref,
+                    allocation_map: Vec::new(),
+                    next_inode_id: 0,
+                }
+            }
+        };
 
         self.txn = TransactionManager::from_recovered(rp.generation, was_b);
-        self.superblock = Some(sb.clone());
-        self.last_superblock_block = Some(rp.superblock_ref.block_id);
+        self.last_superblock_block = Some(sb_block_id);
 
-        // Rebuild allocator knowledge by walking the metadata tree.
-        self.rebuild_allocator(&sb)?;
+        if sb.allocation_map.is_empty() {
+            // Written before the allocation map existed: find the blocks in
+            // use by walking the tree. The next commit writes the map.
+            self.allocator.mark_allocated(sb_block_id)?;
+            self.rebuild_allocator(&sb)?;
+        } else {
+            self.load_allocation_map(&sb)?;
+            self.next_inode_id = sb.next_inode_id;
+        }
+        self.superblock = Some(sb);
 
         Ok(())
     }
@@ -293,15 +307,17 @@ impl FilesystemCore {
     /// `new_dir_page` is the already-modified DirectoryPage of the target dir.
     /// `target_inode` is the inode of the directory that owns `new_dir_page`.
     /// `ancestors` is the chain from root down to (but not including) target.
+    /// `stale_blocks` lists blocks the operation stopped using outside this
+    /// chain; they're freed along with the chain's own once the commit lands.
     fn commit_cow_chain(
         &mut self,
         sb: &Superblock,
         ancestors: &[AncestorEntry],
         target_inode: &Inode,
         new_dir_page: &DirectoryPage,
+        mut stale_blocks: Vec<u64>,
     ) -> FsResult<()> {
         // Collect old block IDs replaced by CoW.  Freed after commit succeeds.
-        let mut stale_blocks: Vec<u64> = Vec::new();
 
         // Target directory: old dir page block.
         stale_blocks.push(target_inode.directory_page_ref.block_id);
@@ -357,18 +373,7 @@ impl FilesystemCore {
         }
 
         // new_inode_block is now the new root inode block.
-        let new_sb = Superblock {
-            generation: sb.generation + 1,
-            root_inode_ref: ObjectRef::new(new_inode_block),
-        };
-        self.commit_superblock(new_sb)?;
-
-        // Free stale blocks after the commit has succeeded.
-        for block_id in stale_blocks {
-            let _ = self.allocator.free(block_id);
-        }
-
-        Ok(())
+        self.commit_superblock(ObjectRef::new(new_inode_block), stale_blocks)
     }
 
     /// CoW-propagate a modified directory page upward through a sub-chain of
@@ -477,8 +482,7 @@ impl FilesystemCore {
             kind: InodeKind::File,
         });
 
-        self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page)?;
-        Ok(())
+        self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page, Vec::new())
     }
 
     /// Write data to a file at the given path.
@@ -543,32 +547,44 @@ impl FilesystemCore {
         };
         let last_chunk = (write_end - 1) / chunk_size;
 
+        // Fetch, in one request, the on-disk content of chunks this write
+        // only partly covers; fully overwritten chunks don't need it.
+        let partial: Vec<&ExtentEntry> = dirty
+            .extent_map
+            .entries
+            .iter()
+            .filter(|e| {
+                let idx = e.chunk_index as usize;
+                let chunk_file_start = idx * chunk_size;
+                let chunk_file_end = std::cmp::min(chunk_file_start + chunk_size, new_size);
+                (first_chunk..=last_chunk).contains(&idx)
+                    && chunk_file_start < old_size
+                    && !dirty.dirty_chunks.contains_key(&e.chunk_index)
+                    && !(write_start <= chunk_file_start && write_end >= chunk_file_end)
+            })
+            .collect();
+        let block_ids: Vec<u64> = partial.iter().map(|e| e.data_ref.block_id).collect();
+        let mut existing: HashMap<u64, Vec<u8>> = partial
+            .iter()
+            .zip(self.read_data_chunks(&block_ids)?)
+            .map(|(e, mut raw)| {
+                raw.truncate(e.plaintext_len as usize);
+                (e.chunk_index, raw)
+            })
+            .collect();
+
         for chunk_idx in first_chunk..=last_chunk {
             let chunk_file_start = chunk_idx * chunk_size;
             let chunk_file_end = std::cmp::min(chunk_file_start + chunk_size, new_size);
             let chunk_len = chunk_file_end - chunk_file_start;
             let chunk_idx_u64 = chunk_idx as u64;
 
-            // If this chunk isn't buffered yet, load its on-disk content (or zeros).
+            // If this chunk isn't buffered yet, start from its on-disk content (or zeros).
             if !dirty.dirty_chunks.contains_key(&chunk_idx_u64) {
                 let mut buf = vec![0u8; chunk_len];
-                if chunk_file_start < old_size {
-                    if let Ok(pos) = dirty
-                        .extent_map
-                        .entries
-                        .binary_search_by_key(&chunk_idx_u64, |e| e.chunk_index)
-                    {
-                        let existing = &dirty.extent_map.entries[pos];
-                        let raw = read_encrypted_raw(
-                            self.store.as_ref(),
-                            self.crypto.as_ref(),
-                            &self.codec,
-                            existing.data_ref.block_id,
-                        )?;
-                        let copy_len = std::cmp::min(existing.plaintext_len as usize, chunk_len);
-                        let src_len = std::cmp::min(copy_len, raw.len());
-                        buf[..src_len].copy_from_slice(&raw[..src_len]);
-                    }
+                if let Some(raw) = existing.remove(&chunk_idx_u64) {
+                    let src_len = std::cmp::min(raw.len(), chunk_len);
+                    buf[..src_len].copy_from_slice(&raw[..src_len]);
                 }
                 dirty.dirty_chunks.insert(chunk_idx_u64, buf);
             }
@@ -630,7 +646,7 @@ impl FilesystemCore {
         }
 
         let extent_map: ExtentMap = self.read_obj(file_inode.extent_map_ref.block_id)?;
-        self.read_chunk_range(&extent_map, file_inode.size, offset, len)
+        self.read_chunk_range(path_key, &extent_map, file_inode.size, offset, len)
     }
 
     /// List entries in a directory at the given path.
@@ -652,9 +668,15 @@ impl FilesystemCore {
             }
         };
 
+        let inode_blocks: Vec<u64> = dir_page
+            .entries
+            .iter()
+            .map(|e| e.inode_ref.block_id)
+            .collect();
+        let inodes: Vec<Inode> = self.read_objs(&inode_blocks)?;
+
         let mut result = Vec::new();
-        for entry in &dir_page.entries {
-            let inode: Inode = self.read_obj(entry.inode_ref.block_id)?;
+        for (entry, inode) in dir_page.entries.iter().zip(inodes) {
             // Use buffered size if this file has pending writes.
             let size = if entry.kind == InodeKind::File {
                 let full_path = format!("{}{}", dir_prefix, entry.name);
@@ -772,8 +794,7 @@ impl FilesystemCore {
             kind: InodeKind::Directory,
         });
 
-        self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page)?;
-        Ok(())
+        self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page, Vec::new())
     }
 
     /// Remove a file or empty directory at the given path.
@@ -825,15 +846,8 @@ impl FilesystemCore {
         }
 
         dir_page.entries.remove(idx);
-        // commit_cow_chain frees its own stale CoW blocks.
-        self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page)?;
-
-        // Free blocks that belonged to the removed entry.
-        for block_id in stale_blocks {
-            let _ = self.allocator.free(block_id);
-        }
-
-        Ok(())
+        // Frees the removed entry's blocks once the commit lands.
+        self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page, stale_blocks)
     }
 
     /// Rename or move a file or directory.  Supports both same-directory
@@ -867,7 +881,7 @@ impl FilesystemCore {
                 .ok_or_else(|| FsError::FileNotFound(old_leaf.to_string()))?;
 
             entry.name = new_leaf.to_string();
-            self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page)?;
+            self.commit_cow_chain(&sb, &ancestors, &target_inode, &dir_page, Vec::new())?;
         } else {
             // ── Cross-directory rename / move. ──
 
@@ -986,13 +1000,15 @@ impl FilesystemCore {
                 merged_common_dp.entries[ci].inode_ref = ObjectRef::new(new_dst_child);
             }
 
-            // CoW from the common ancestor up to root and commit.
-            self.commit_cow_chain(&sb, &common_ancestors, &common_inode, &merged_common_dp)?;
-
-            // Free sub-chain stale blocks (commit_cow_chain frees its own).
-            for block_id in stale_blocks {
-                let _ = self.allocator.free(block_id);
-            }
+            // CoW from the common ancestor up to root and commit, freeing the
+            // sub-chains' stale blocks once it lands.
+            self.commit_cow_chain(
+                &sb,
+                &common_ancestors,
+                &common_inode,
+                &merged_common_dp,
+                stale_blocks,
+            )?;
         }
 
         Ok(())
@@ -1019,6 +1035,12 @@ impl FilesystemCore {
     #[cfg(test)]
     pub fn free_block_count(&self) -> u64 {
         self.allocator.free_count()
+    }
+
+    /// Returns the IDs of every allocated block, in ascending order.
+    #[cfg(test)]
+    pub fn allocated_block_ids(&self) -> Vec<u64> {
+        self.allocator.allocated_block_ids()
     }
 
     /// Fill every unallocated block with cryptographically random data.
@@ -1141,7 +1163,11 @@ impl FilesystemCore {
             }
         }
 
-        // Single batched write for all dirty chunks + extent map + inode.
+        // Stage the data chunks; they go out with the extent map, inode and
+        // directory chain in the commit's single batch.
+        for (id, data) in batch {
+            self.stage_block(id, data);
+        }
         extent_map.entries.sort_by_key(|e| e.chunk_index);
 
         // Old extent map block is stale.
@@ -1151,14 +1177,7 @@ impl FilesystemCore {
 
         // Prepare extent map block.
         let new_em_block = self.allocator.allocate()?;
-        let em_encrypted = prepare_encrypted_object(
-            block_size,
-            self.crypto.as_ref(),
-            &self.codec,
-            ObjectKind::ExtentMap,
-            &extent_map,
-        )?;
-        batch.push((new_em_block, em_encrypted));
+        self.write_obj(new_em_block, ObjectKind::ExtentMap, &extent_map)?;
 
         // Old file inode block is stale — find it from the dir entry.
         let old_inode_block = dir_page
@@ -1176,28 +1195,7 @@ impl FilesystemCore {
         new_inode.extent_map_ref = ObjectRef::new(new_em_block);
         new_inode.modified_at = now_secs();
         let new_inode_block = self.allocator.allocate()?;
-        let inode_encrypted = prepare_encrypted_object(
-            block_size,
-            self.crypto.as_ref(),
-            &self.codec,
-            ObjectKind::Inode,
-            &new_inode,
-        )?;
-        batch.push((new_inode_block, inode_encrypted));
-
-        // Write ALL blocks in one call (data chunks + extent map + inode).
-        {
-            let mut cache = self.obj_cache.borrow_mut();
-            for &(id, _) in &batch {
-                cache.pop(&id);
-            }
-            drop(cache);
-            let refs: Vec<(u64, &[u8])> = batch
-                .iter()
-                .map(|(id, data)| (*id, data.as_slice()))
-                .collect();
-            self.store.write_blocks(&refs)?;
-        }
+        self.write_obj(new_inode_block, ObjectKind::Inode, &new_inode)?;
 
         // Update dir entry.
         let mut new_dir_page = dir_page.clone();
@@ -1207,15 +1205,9 @@ impl FilesystemCore {
             }
         }
 
-        // commit_cow_chain frees its own stale blocks (dir pages, ancestor inodes).
-        self.commit_cow_chain(&sb, &ancestors, &target_inode, &new_dir_page)?;
-
-        // Free file-level stale blocks (data chunks, old extent map, old inode).
-        for block_id in stale_blocks {
-            let _ = self.allocator.free(block_id);
-        }
-
-        Ok(())
+        // Frees the file's stale blocks (data chunks, old extent map, old
+        // inode) along with the chain's once the commit lands.
+        self.commit_cow_chain(&sb, &ancestors, &target_inode, &new_dir_page, stale_blocks)
     }
 
     /// Flush all buffered file writes to the block store.
@@ -1242,6 +1234,26 @@ impl FilesystemCore {
         let first_chunk = start / chunk_size;
         let last_chunk = (end - 1) / chunk_size;
 
+        // Fetch every on-disk chunk that isn't buffered in one request.
+        let on_disk: Vec<&ExtentEntry> = dirty
+            .extent_map
+            .entries
+            .iter()
+            .filter(|e| {
+                (first_chunk as u64..=last_chunk as u64).contains(&e.chunk_index)
+                    && !dirty.dirty_chunks.contains_key(&e.chunk_index)
+            })
+            .collect();
+        let block_ids: Vec<u64> = on_disk.iter().map(|e| e.data_ref.block_id).collect();
+        let mut disk_chunks: HashMap<u64, Vec<u8>> = on_disk
+            .iter()
+            .zip(self.read_data_chunks(&block_ids)?)
+            .map(|(e, mut raw)| {
+                raw.truncate(e.plaintext_len as usize);
+                (e.chunk_index, raw)
+            })
+            .collect();
+
         for chunk_idx in first_chunk..=last_chunk {
             let chunk_file_start = chunk_idx * chunk_size;
             let chunk_file_end = std::cmp::min(chunk_file_start + chunk_size, file_size);
@@ -1250,20 +1262,8 @@ impl FilesystemCore {
             // Get chunk data from buffer or disk.
             let chunk_data: Vec<u8> = if let Some(buf) = dirty.dirty_chunks.get(&chunk_idx_u64) {
                 buf.clone()
-            } else if let Ok(pos) = dirty
-                .extent_map
-                .entries
-                .binary_search_by_key(&chunk_idx_u64, |e| e.chunk_index)
-            {
-                let entry = &dirty.extent_map.entries[pos];
-                let raw = read_encrypted_raw(
-                    self.store.as_ref(),
-                    self.crypto.as_ref(),
-                    &self.codec,
-                    entry.data_ref.block_id,
-                )?;
-                let plain_len = std::cmp::min(entry.plaintext_len as usize, raw.len());
-                raw[..plain_len].to_vec()
+            } else if let Some(raw) = disk_chunks.remove(&chunk_idx_u64) {
+                raw
             } else {
                 vec![0u8; chunk_file_end - chunk_file_start]
             };
@@ -1306,44 +1306,142 @@ impl FilesystemCore {
     }
 
     fn read_obj<T: serde::de::DeserializeOwned>(&self, block_id: u64) -> FsResult<T> {
-        let mut cache = self.obj_cache.borrow_mut();
-        if let Some(plaintext) = cache.get(&block_id) {
-            return self.codec.deserialize_object(plaintext);
-        }
-        let plaintext = decrypt_block_to_plaintext(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            block_id,
-        )?;
-        let result = self.codec.deserialize_object(&plaintext);
-        cache.put(block_id, plaintext);
-        result
+        let mut objs = self.read_objs(&[block_id])?;
+        Ok(objs.pop().expect("one object per block"))
     }
 
+    /// Read several metadata objects, fetching every one that isn't cached
+    /// in a single batched request.
+    fn read_objs<T: serde::de::DeserializeOwned>(&self, block_ids: &[u64]) -> FsResult<Vec<T>> {
+        let mut plaintexts: Vec<Option<Vec<u8>>> = {
+            let mut cache = self.obj_cache.borrow_mut();
+            block_ids.iter().map(|id| cache.get(id).cloned()).collect()
+        };
+        let missing: Vec<u64> = block_ids
+            .iter()
+            .zip(&plaintexts)
+            .filter(|(_, p)| p.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        if !missing.is_empty() {
+            let blocks = self.fetch_blocks(&missing)?;
+            let mut fetched = missing.iter().zip(blocks);
+            let mut cache = self.obj_cache.borrow_mut();
+            for (slot, &id) in plaintexts.iter_mut().zip(block_ids) {
+                if slot.is_none() {
+                    let (_, block) = fetched.next().expect("one block per missing ID");
+                    let plaintext = decrypt_block(self.crypto.as_ref(), &self.codec, id, &block)?;
+                    cache.put(id, plaintext.clone());
+                    *slot = Some(plaintext);
+                }
+            }
+        }
+        plaintexts
+            .into_iter()
+            .map(|p| self.codec.deserialize_object(&p.expect("filled above")))
+            .collect()
+    }
+
+    /// Read and decrypt several file data chunks, fetching every one that
+    /// isn't cached in a single batched request.
+    fn read_data_chunks(&self, block_ids: &[u64]) -> FsResult<Vec<Vec<u8>>> {
+        let mut chunks: Vec<Option<Vec<u8>>> = {
+            let mut cache = self.chunk_cache.borrow_mut();
+            block_ids.iter().map(|id| cache.get(id).cloned()).collect()
+        };
+        let missing: Vec<u64> = block_ids
+            .iter()
+            .zip(&chunks)
+            .filter(|(_, c)| c.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        if !missing.is_empty() {
+            let blocks = self.fetch_blocks(&missing)?;
+            let mut cache = self.chunk_cache.borrow_mut();
+            for (&id, block) in missing.iter().zip(blocks) {
+                let chunk = decrypt_block(self.crypto.as_ref(), &self.codec, id, &block)?;
+                cache.put(id, chunk);
+            }
+            for (slot, id) in chunks.iter_mut().zip(block_ids) {
+                if slot.is_none() {
+                    *slot = cache.peek(id).cloned();
+                }
+            }
+        }
+        chunks
+            .into_iter()
+            .zip(block_ids)
+            .map(|(c, &id)| c.ok_or(FsError::ObjectNotFound(id)))
+            .collect()
+    }
+
+    /// Fetch raw blocks, taking staged (not yet sent) writes into account,
+    /// with one batched request for the rest.
+    fn fetch_blocks(&self, block_ids: &[u64]) -> FsResult<Vec<Vec<u8>>> {
+        let remote: Vec<u64> = block_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.staged.contains_key(id))
+            .collect();
+        let mut fetched = self.store.read_blocks(&remote)?.into_iter();
+        block_ids
+            .iter()
+            .map(|id| match self.staged.get(id) {
+                Some(block) => Ok(block.clone()),
+                None => fetched
+                    .next()
+                    .ok_or_else(|| FsError::Internal("store returned too few blocks".into())),
+            })
+            .collect()
+    }
+
+    /// Encrypt an object into a block and stage it for the next commit,
+    /// caching its plaintext so later operations don't read it back.
     fn write_obj<T: serde::Serialize>(
-        &self,
+        &mut self,
         block_id: u64,
         kind: ObjectKind,
         obj: &T,
     ) -> FsResult<()> {
+        let plaintext = self.codec.serialize_object(obj)?;
+        let block = prepare_encrypted_block(
+            self.store.block_size(),
+            self.crypto.as_ref(),
+            &self.codec,
+            kind,
+            &plaintext,
+        )?;
+        self.stage_block(block_id, block);
+        self.obj_cache.borrow_mut().put(block_id, plaintext);
+        Ok(())
+    }
+
+    /// Stage a ready-to-write block for the next commit.
+    fn stage_block(&mut self, block_id: u64, block: Vec<u8>) {
         // Invalidate any cached plaintext for this block (freed blocks may be
         // reallocated and written with different content).
         self.obj_cache.borrow_mut().pop(&block_id);
-        write_encrypted_object(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            block_id,
-            kind,
-            obj,
-        )
+        self.chunk_cache.borrow_mut().pop(&block_id);
+        self.staged.insert(block_id, block);
+    }
+
+    /// Send every staged block to the store in one batch.
+    fn write_staged(&mut self) -> FsResult<()> {
+        let staged = std::mem::take(&mut self.staged);
+        let refs: Vec<(u64, &[u8])> = staged
+            .iter()
+            .map(|(&id, data)| (id, data.as_slice()))
+            .collect();
+        self.store.write_blocks(&refs)
     }
 
     /// Read only the chunks that overlap `[offset, offset+len)` from the
-    /// extent map, avoiding the cost of decrypting the entire file.
+    /// extent map, avoiding the cost of decrypting the entire file. When
+    /// reads of `path_key` look sequential, the next chunks are fetched in
+    /// the same request and cached.
     fn read_chunk_range(
         &self,
+        path_key: &str,
         extent_map: &ExtentMap,
         file_size: u64,
         offset: u64,
@@ -1358,44 +1456,64 @@ impl FilesystemCore {
 
         let first_chunk = (start / chunk_size) as u64;
         let last_chunk = ((end - 1) / chunk_size) as u64;
-        let mut result = Vec::with_capacity(end - start);
 
+        let sequential = {
+            let mut last_read = self.last_read.borrow_mut();
+            let sequential = matches!(&*last_read, Some((p, e)) if p == path_key && *e == offset);
+            *last_read = Some((path_key.to_string(), end as u64));
+            sequential
+        };
+        // Read ahead only when this read has to go to the store anyway, so
+        // the window advances in large steps rather than a chunk at a time.
+        let needs_fetch = {
+            let cache = self.chunk_cache.borrow();
+            extent_map.entries.iter().any(|e| {
+                (first_chunk..=last_chunk).contains(&e.chunk_index)
+                    && !cache.contains(&e.data_ref.block_id)
+            })
+        };
+        let fetch_last = if sequential && needs_fetch {
+            last_chunk + READ_AHEAD_CHUNKS as u64
+        } else {
+            last_chunk
+        };
+
+        // Fetch every stored chunk in the range (plus read-ahead) at once.
+        let entries: Vec<&ExtentEntry> = extent_map
+            .entries
+            .iter()
+            .filter(|e| (first_chunk..=fetch_last).contains(&e.chunk_index))
+            .collect();
+        let block_ids: Vec<u64> = entries.iter().map(|e| e.data_ref.block_id).collect();
+        let chunks = self.read_data_chunks(&block_ids)?;
+        let stored: HashMap<u64, (&ExtentEntry, Vec<u8>)> = entries
+            .into_iter()
+            .zip(chunks)
+            .map(|(e, c)| (e.chunk_index, (e, c)))
+            .collect();
+
+        let mut result = Vec::with_capacity(end - start);
         for chunk_idx in first_chunk..=last_chunk {
             let chunk_file_start = chunk_idx as usize * chunk_size;
-
-            // Find the extent entry for this chunk via binary search.
-            let chunk_data = if let Ok(pos) = extent_map
-                .entries
-                .binary_search_by_key(&chunk_idx, |e| e.chunk_index)
-            {
-                let entry = &extent_map.entries[pos];
-                let raw = read_encrypted_raw(
-                    self.store.as_ref(),
-                    self.crypto.as_ref(),
-                    &self.codec,
-                    entry.data_ref.block_id,
-                )?;
-                let plain_len = std::cmp::min(entry.plaintext_len as usize, raw.len());
-                raw[..plain_len].to_vec()
-            } else {
-                // Sparse hole: return zeros up to chunk boundary or file end.
-                let hole_end = std::cmp::min(chunk_file_start + chunk_size, file_size as usize);
-                vec![0u8; hole_end - chunk_file_start]
+            let chunk_data = match stored.get(&chunk_idx) {
+                Some((entry, raw)) => {
+                    let plain_len = std::cmp::min(entry.plaintext_len as usize, raw.len());
+                    &raw[..plain_len]
+                }
+                None => {
+                    // Sparse hole: zeros up to chunk boundary or file end.
+                    let hole_end = std::cmp::min(chunk_file_start + chunk_size, file_size as usize);
+                    result.resize(
+                        result.len() + (hole_end.min(end) - chunk_file_start.max(start)),
+                        0,
+                    );
+                    continue;
+                }
             };
 
             // Slice to the requested range within this chunk.
-            let read_start = if chunk_idx == first_chunk {
-                start - chunk_file_start
-            } else {
-                0
-            };
-            let read_end = if chunk_idx == last_chunk {
-                end - chunk_file_start
-            } else {
-                chunk_data.len()
-            };
-            let read_end = std::cmp::min(read_end, chunk_data.len());
-
+            let read_start = start.saturating_sub(chunk_file_start);
+            let read_end = std::cmp::min(end - chunk_file_start, chunk_data.len());
             if read_start < read_end {
                 result.extend_from_slice(&chunk_data[read_start..read_end]);
             }
@@ -1404,8 +1522,7 @@ impl FilesystemCore {
         Ok(result)
     }
 
-    fn read_storage_header(&self) -> FsResult<StorageHeader> {
-        let block = self.store.read_block(BLOCK_STORAGE_HEADER)?;
+    fn parse_storage_header(&self, block: &[u8]) -> FsResult<StorageHeader> {
         if block.len() < 4 {
             return Err(FsError::InvalidSuperblock);
         }
@@ -1417,75 +1534,166 @@ impl FilesystemCore {
             .deserialize_object::<StorageHeader>(&block[4..4 + len])
     }
 
-    fn commit_superblock(&mut self, sb: Superblock) -> FsResult<()> {
-        let new_sb_block = self.txn.commit(
-            self.store.as_ref(),
-            self.crypto.as_ref(),
-            &self.codec,
-            &self.allocator,
-            &sb,
-        )?;
-        // Free the previous superblock block now that the new one is committed.
-        if let Some(old) = self.last_superblock_block {
-            let _ = self.allocator.free(old);
+    /// Bits of the allocation bitmap that fit in one block.
+    fn allocation_bits_per_chunk(&self) -> u64 {
+        // Leave room for the Vec length prefix inside the encrypted payload.
+        (max_chunk_payload(self.store.block_size()) as u64 - 8) * 8
+    }
+
+    /// Write a new superblock pointing at `root_inode_ref`, along with every
+    /// staged block and a fresh allocation map, then point the root pointer
+    /// at it. Takes two round trips: one batch for all the objects, then the
+    /// root pointer, which must only land once they have.
+    ///
+    /// `stale_blocks` are blocks the new tree no longer uses. They're left
+    /// out of the allocation map and freed once the commit lands.
+    fn commit_superblock(
+        &mut self,
+        root_inode_ref: ObjectRef,
+        mut stale_blocks: Vec<u64>,
+    ) -> FsResult<()> {
+        let result = self.write_commit(root_inode_ref, &mut stale_blocks);
+        // Anything still staged belongs to a tree that never got committed.
+        self.staged.clear();
+        let sb = result?;
+
+        for block_id in stale_blocks {
+            let _ = self.allocator.free(block_id);
         }
-        self.last_superblock_block = Some(new_sb_block);
         self.superblock = Some(sb);
         Ok(())
     }
 
-    /// Walk the metadata tree from the superblock and mark all referenced blocks
-    /// as allocated in the allocator. Used during open/mount.
-    fn rebuild_allocator(&mut self, sb: &Superblock) -> FsResult<()> {
-        // Mark superblock block.
-        // The superblock_ref's block was allocated by the transaction manager.
-        // We also need to mark root pointer blocks, but those are reserved (0,1,2).
+    fn write_commit(
+        &mut self,
+        root_inode_ref: ObjectRef,
+        stale_blocks: &mut Vec<u64>,
+    ) -> FsResult<Superblock> {
+        let total_blocks = self.store.total_blocks();
+        let bits_per_chunk = self.allocation_bits_per_chunk();
+        let sb_block = self.allocator.allocate()?;
+        let map_blocks = (0..total_blocks.div_ceil(bits_per_chunk))
+            .map(|_| self.allocator.allocate())
+            .collect::<FsResult<Vec<u64>>>()?;
 
-        // We need to find which block the superblock is stored in.
-        // The root pointer tells us.
-        let (rp, _) = TransactionManager::recover_latest(self.store.as_ref(), &self.codec)?
-            .ok_or(FsError::InvalidRootPointer)?;
-        self.allocator.mark_allocated(rp.superblock_ref.block_id)?;
-
-        // Walk root inode.
-        self.mark_inode_tree(sb.root_inode_ref.block_id)?;
-
-        // Set next_inode_id to be higher than any seen inode.
-        // (We updated it during the walk.)
-
-        Ok(())
-    }
-
-    fn mark_inode_tree(&mut self, inode_block: u64) -> FsResult<()> {
-        self.allocator.mark_allocated(inode_block)?;
-        let inode: Inode = self.read_obj(inode_block)?;
-
-        if inode.id >= self.next_inode_id {
-            self.next_inode_id = inode.id + 1;
+        // The previous superblock and allocation map are superseded too.
+        stale_blocks.extend(self.last_superblock_block);
+        if let Some(prev) = &self.superblock {
+            stale_blocks.extend(prev.allocation_map.iter().map(|r| r.block_id));
         }
 
-        match inode.kind {
-            InodeKind::Directory => {
-                if !inode.directory_page_ref.is_null() {
-                    self.allocator
-                        .mark_allocated(inode.directory_page_ref.block_id)?;
-                    let dir_page: DirectoryPage =
-                        self.read_obj(inode.directory_page_ref.block_id)?;
-                    for entry in &dir_page.entries {
-                        self.mark_inode_tree(entry.inode_ref.block_id)?;
+        // The map records the blocks in use once this commit lands, which
+        // includes the new superblock and the map's own blocks.
+        let stale: HashSet<u64> = stale_blocks.iter().copied().collect();
+        let mut chunks: Vec<Vec<u8>> = (0..map_blocks.len() as u64)
+            .map(|i| {
+                let bits = (total_blocks - i * bits_per_chunk).min(bits_per_chunk);
+                vec![0u8; bits.div_ceil(8) as usize]
+            })
+            .collect();
+        for id in self.allocator.allocated_block_ids() {
+            if !stale.contains(&id) {
+                let bit = id % bits_per_chunk;
+                chunks[(id / bits_per_chunk) as usize][(bit / 8) as usize] |= 1 << (bit % 8);
+            }
+        }
+        for (bits, &block) in chunks.into_iter().zip(&map_blocks) {
+            self.write_obj(
+                block,
+                ObjectKind::AllocationMap,
+                &AllocationMapChunk { bits },
+            )?;
+        }
+
+        let sb = Superblock {
+            generation: self.superblock.as_ref().map_or(1, |s| s.generation + 1),
+            root_inode_ref,
+            allocation_map: map_blocks.into_iter().map(ObjectRef::new).collect(),
+            next_inode_id: self.next_inode_id,
+        };
+        let sb_bytes = self.codec.serialize_object(&sb)?;
+        let sb_encrypted = prepare_encrypted_block(
+            self.store.block_size(),
+            self.crypto.as_ref(),
+            &self.codec,
+            ObjectKind::Superblock,
+            &sb_bytes,
+        )?;
+        self.stage_block(sb_block, sb_encrypted);
+
+        self.write_staged()?;
+        self.txn.commit(
+            self.store.as_ref(),
+            &self.codec,
+            sb_block,
+            *blake3::hash(&sb_bytes).as_bytes(),
+        )?;
+        self.last_superblock_block = Some(sb_block);
+        Ok(sb)
+    }
+
+    /// Mark the blocks recorded in the superblock's allocation map as in use.
+    fn load_allocation_map(&mut self, sb: &Superblock) -> FsResult<()> {
+        let bits_per_chunk = self.allocation_bits_per_chunk();
+        let block_ids: Vec<u64> = sb.allocation_map.iter().map(|r| r.block_id).collect();
+        let chunks: Vec<AllocationMapChunk> = self.read_objs(&block_ids)?;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let first_block = i as u64 * bits_per_chunk;
+            for (byte_idx, &byte) in chunk.bits.iter().enumerate() {
+                for bit in 0..8 {
+                    if byte & (1 << bit) != 0 {
+                        self.allocator
+                            .mark_allocated(first_block + byte_idx as u64 * 8 + bit)?;
                     }
                 }
             }
-            InodeKind::File => {
-                if !inode.extent_map_ref.is_null() {
-                    self.allocator
-                        .mark_allocated(inode.extent_map_ref.block_id)?;
-                    let extent_map: ExtentMap = self.read_obj(inode.extent_map_ref.block_id)?;
-                    for entry in &extent_map.entries {
+        }
+        Ok(())
+    }
+
+    /// Walk the metadata tree from the superblock and mark every referenced
+    /// block as allocated, one level of the tree per batched request. Used to
+    /// mount filesystems written before the allocation map existed.
+    fn rebuild_allocator(&mut self, sb: &Superblock) -> FsResult<()> {
+        let mut inode_blocks = vec![sb.root_inode_ref.block_id];
+        while !inode_blocks.is_empty() {
+            let inodes: Vec<Inode> = self.read_objs(&inode_blocks)?;
+            let mut dir_pages = Vec::new();
+            let mut extent_maps = Vec::new();
+            for (&block, inode) in inode_blocks.iter().zip(&inodes) {
+                self.allocator.mark_allocated(block)?;
+                if inode.id >= self.next_inode_id {
+                    self.next_inode_id = inode.id + 1;
+                }
+                match inode.kind {
+                    InodeKind::Directory if !inode.directory_page_ref.is_null() => {
+                        dir_pages.push(inode.directory_page_ref.block_id)
+                    }
+                    InodeKind::File if !inode.extent_map_ref.is_null() => {
+                        extent_maps.push(inode.extent_map_ref.block_id)
+                    }
+                    _ => {}
+                }
+            }
+
+            // Fetch this level's directory pages and extent maps together.
+            let pages_and_maps: Vec<u64> = dir_pages.iter().chain(&extent_maps).copied().collect();
+            let blocks = self.fetch_blocks(&pages_and_maps)?;
+            let mut next = Vec::new();
+            for (i, (&block, raw)) in pages_and_maps.iter().zip(blocks).enumerate() {
+                self.allocator.mark_allocated(block)?;
+                let plaintext = decrypt_block(self.crypto.as_ref(), &self.codec, block, &raw)?;
+                if i < dir_pages.len() {
+                    let page: DirectoryPage = self.codec.deserialize_object(&plaintext)?;
+                    next.extend(page.entries.iter().map(|e| e.inode_ref.block_id));
+                } else {
+                    let map: ExtentMap = self.codec.deserialize_object(&plaintext)?;
+                    for entry in &map.entries {
                         self.allocator.mark_allocated(entry.data_ref.block_id)?;
                     }
                 }
             }
+            inode_blocks = next;
         }
         Ok(())
     }

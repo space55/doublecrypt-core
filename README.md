@@ -124,13 +124,14 @@ All persistent structures live here. They derive `Serialize` + `Deserialize` for
 | ----------------- | --------------------------------------------------------------------------------------------------- |
 | `StorageHeader`   | Written to block 0. Contains magic (`DBLCRYPT`), version, block size, total blocks.                 |
 | `RootPointer`     | Written to blocks 1 or 2. Contains generation counter, superblock reference, BLAKE3 checksum.       |
-| `Superblock`      | Points to the root inode. Written encrypted to a data block.                                        |
+| `Superblock`      | Points to the root inode and the allocation map; holds the next inode ID. Encrypted.               |
+| `AllocationMapChunk` | Part of the bitmap of blocks in use, so mounting doesn't walk the whole tree. Encrypted.          |
 | `Inode`           | Metadata for a file or directory: kind, size, timestamps, refs to directory page / extent map.      |
 | `DirectoryPage`   | List of `DirectoryEntry` structs (name, inode ref, kind).                                           |
 | `ExtentMap`       | List of `ExtentEntry` structs mapping chunk index → encrypted data block.                           |
 | `EncryptedObject` | On-disk envelope: `ObjectKind`, version, 12-byte nonce, ciphertext.                                 |
 | `ObjectRef`       | A typed block pointer (`u64`). `ObjectRef::null()` is `u64::MAX`.                                   |
-| `ObjectKind`      | Discriminator: `Superblock`, `RootPointer`, `Inode`, `DirectoryPage`, `ExtentMap`, `FileDataChunk`. |
+| `ObjectKind`      | Discriminator: `Superblock`, `RootPointer`, `Inode`, `DirectoryPage`, `ExtentMap`, `FileDataChunk`, `AllocationMap`. |
 
 ### `block_store` — Storage backends
 
