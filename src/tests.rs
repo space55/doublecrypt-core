@@ -1234,3 +1234,51 @@ fn test_reformatting_a_used_store() {
     reopened.open().unwrap();
     assert!(reopened.list_directory("").unwrap().is_empty());
 }
+
+#[test]
+fn test_mount_falls_back_when_newest_root_pointer_is_bad() {
+    use crate::codec::{ObjectCodec, PostcardCodec};
+    use crate::model::{ObjectRef, RootPointer, BLOCK_ROOT_POINTER_B};
+
+    // What formatting a used vault left behind before slot B was cleared: a
+    // fresh filesystem in slot A, and an old, higher-generation root pointer
+    // in slot B whose superblock has been overwritten with random data.
+    let (_, store, crypto) = make_fs();
+    let mut random = vec![0u8; store.block_size()];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut random);
+    store.write_block(900, &random).unwrap();
+    let stale = PostcardCodec
+        .serialize_object(&RootPointer {
+            generation: 500,
+            superblock_ref: ObjectRef::new(900),
+            checksum: [0; 32],
+        })
+        .unwrap();
+    let mut block = vec![0u8; store.block_size()];
+    block[..4].copy_from_slice(&(stale.len() as u32).to_le_bytes());
+    block[4..4 + stale.len()].copy_from_slice(&stale);
+    store.write_block(BLOCK_ROOT_POINTER_B, &block).unwrap();
+
+    let mut fs = FilesystemCore::new(store.clone(), crypto.clone());
+    fs.open().unwrap();
+    assert!(fs.list_directory("").unwrap().is_empty());
+
+    // The next commit replaces the bad slot, and later mounts use it.
+    fs.create_file("after").unwrap();
+    let mut fs = FilesystemCore::new(store.clone(), crypto.clone());
+    fs.open().unwrap();
+    assert_eq!(fs.list_directory("").unwrap().len(), 1);
+    fs.create_file("again").unwrap();
+    let mut fs = FilesystemCore::new(store.clone(), crypto);
+    fs.open().unwrap();
+    assert_eq!(fs.list_directory("").unwrap().len(), 2);
+
+    // The wrong key still fails as a decryption error, not a missing object.
+    let wrong = Arc::new(ChaChaEngine::generate().unwrap());
+    let mut fs = FilesystemCore::new(store, wrong);
+    let err = fs.open().unwrap_err();
+    assert!(
+        matches!(err, crate::error::FsError::Decryption(_)),
+        "{err:?}"
+    );
+}

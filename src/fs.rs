@@ -187,32 +187,41 @@ impl FilesystemCore {
             return Err(FsError::InvalidSuperblock);
         }
 
-        // Recover latest root pointer.
-        let (rp, was_b) = TransactionManager::latest(
-            TransactionManager::parse_root_pointer(&self.codec, &reserved[1]),
-            TransactionManager::parse_root_pointer(&self.codec, &reserved[2]),
-        )
-        .ok_or(FsError::InvalidRootPointer)?;
-
-        // Read and verify the superblock.
-        let sb_block_id = rp.superblock_ref.block_id;
-        let sb_block = self.store.read_block(sb_block_id)?;
-        let sb_bytes = decrypt_block(self.crypto.as_ref(), &self.codec, sb_block_id, &sb_block)?;
-        if *blake3::hash(&sb_bytes).as_bytes() != rp.checksum {
-            return Err(FsError::InvalidSuperblock);
-        }
-        let sb = match self.codec.deserialize_object::<Superblock>(&sb_bytes) {
-            Ok(sb) => sb,
-            Err(_) => {
-                let v1: SuperblockV1 = self.codec.deserialize_object(&sb_bytes)?;
-                Superblock {
-                    generation: v1.generation,
-                    root_inode_ref: v1.root_inode_ref,
-                    allocation_map: Vec::new(),
-                    next_inode_id: 0,
+        // Use the newest root pointer whose superblock verifies. If the newest
+        // one is bad (say a commit was cut short, or it's left over from an
+        // earlier filesystem on this store), fall back to the other slot.
+        let mut slots = [
+            (
+                TransactionManager::parse_root_pointer(&self.codec, &reserved[1]),
+                false,
+            ),
+            (
+                TransactionManager::parse_root_pointer(&self.codec, &reserved[2]),
+                true,
+            ),
+        ];
+        slots.sort_by_key(|(rp, _)| std::cmp::Reverse(rp.as_ref().map(|rp| rp.generation)));
+        let mut first_error = None;
+        let mut recovered = None;
+        for (rp, was_b) in slots {
+            let Some(rp) = rp else { continue };
+            // A failed read is an I/O problem, not a bad slot, so it isn't
+            // worth falling back over.
+            let sb_block = self.store.read_block(rp.superblock_ref.block_id)?;
+            match self.verify_superblock(&rp, &sb_block) {
+                Ok(sb) => {
+                    recovered = Some((rp, was_b, sb));
+                    break;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
                 }
             }
+        }
+        let Some((rp, was_b, sb)) = recovered else {
+            return Err(first_error.unwrap_or(FsError::InvalidRootPointer));
         };
+        let sb_block_id = rp.superblock_ref.block_id;
 
         self.txn = TransactionManager::from_recovered(rp.generation, was_b);
         self.last_superblock_block = Some(sb_block_id);
@@ -1520,6 +1529,32 @@ impl FilesystemCore {
         }
 
         Ok(result)
+    }
+
+    /// Decrypt the superblock a root pointer refers to and check it against
+    /// the pointer's checksum.
+    fn verify_superblock(&self, rp: &RootPointer, sb_block: &[u8]) -> FsResult<Superblock> {
+        let sb_bytes = decrypt_block(
+            self.crypto.as_ref(),
+            &self.codec,
+            rp.superblock_ref.block_id,
+            sb_block,
+        )?;
+        if *blake3::hash(&sb_bytes).as_bytes() != rp.checksum {
+            return Err(FsError::InvalidSuperblock);
+        }
+        match self.codec.deserialize_object::<Superblock>(&sb_bytes) {
+            Ok(sb) => Ok(sb),
+            Err(_) => {
+                let v1: SuperblockV1 = self.codec.deserialize_object(&sb_bytes)?;
+                Ok(Superblock {
+                    generation: v1.generation,
+                    root_inode_ref: v1.root_inode_ref,
+                    allocation_map: Vec::new(),
+                    next_inode_id: 0,
+                })
+            }
+        }
     }
 
     fn parse_storage_header(&self, block: &[u8]) -> FsResult<StorageHeader> {
