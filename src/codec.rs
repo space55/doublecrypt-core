@@ -105,7 +105,8 @@ pub fn prepare_encrypted_block(
     let encrypted = encrypt_object(crypto, kind, raw_data)?;
     let envelope_bytes = codec.serialize_object(&encrypted)?;
 
-    if envelope_bytes.len() > block_size {
+    // The envelope follows a 4-byte length prefix.
+    if 4 + envelope_bytes.len() > block_size {
         return Err(FsError::DataTooLarge(envelope_bytes.len()));
     }
 
@@ -178,5 +179,32 @@ mod tests {
         assert_eq!(recovered.id, 42);
         assert_eq!(recovered.size, 1024);
         assert_eq!(recovered.kind, InodeKind::File);
+    }
+
+    #[test]
+    fn test_payloads_near_the_block_size_fit_or_fail_cleanly() {
+        let engine = ChaChaEngine::generate().unwrap();
+        let codec = PostcardCodec;
+        let block_size = 4096;
+        let mut fitted = 0;
+        for len in block_size - 80..=block_size {
+            let raw = vec![0x5a; len];
+            match prepare_encrypted_block(
+                block_size,
+                &engine,
+                &codec,
+                ObjectKind::FileDataChunk,
+                &raw,
+            ) {
+                Ok(block) => {
+                    assert_eq!(block.len(), block_size);
+                    assert_eq!(decrypt_block(&engine, &codec, 3, &block).unwrap(), raw);
+                    fitted += 1;
+                }
+                Err(FsError::DataTooLarge(_)) => {}
+                Err(e) => panic!("unexpected error for {len} bytes: {e}"),
+            }
+        }
+        assert!(fitted > 0);
     }
 }
